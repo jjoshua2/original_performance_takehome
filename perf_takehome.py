@@ -42,10 +42,10 @@ class KernelBuilder:
     def __init__(
         self,
         unroll: int = 7,
-        load_interleave: int = 2,
+        load_interleave: int = 1,
         compute_schedule: str = "stagewise",
         hash_interleave: tuple[int, int, int] | None = None,
-        block_group: int | None = None,
+        block_group: int | None = 2,
         gather_strategy: str = "by_buffer",
         ii_target: int | None = None,
         clamp_strategy: str = "valu",
@@ -147,7 +147,7 @@ class KernelBuilder:
                     return []
                 candidates = sorted(
                     ready_by_engine[engine],
-                    key=lambda i: (-crit[i], -len(succs[i]), -i),
+                    key=lambda i: (-len(succs[i]) * crit[i], -i),
                 )
                 picks = []
                 for i in candidates:
@@ -714,11 +714,12 @@ class KernelBuilder:
                 maybe_emit_loads(extra_loads)
                 maybe_emit_loads(extra_loads)
             else:
+                # Optimized: compute 2*idx+1 and val&1 in parallel
+                body.append(("valu", ("multiply_add", vec_tmp3, idx_addr, two_v, one_v)))
                 body.append(("valu", ("&", vec_tmp1, val_addr, one_v)))
                 maybe_emit_loads(extra_loads)
-                body.append(("valu", ("+", vec_tmp3, vec_tmp1, one_v)))
                 maybe_emit_loads(extra_loads)
-                body.append(("valu", ("multiply_add", idx_addr, idx_addr, two_v, vec_tmp3)))
+                body.append(("valu", ("+", idx_addr, vec_tmp3, vec_tmp1)))
                 maybe_emit_loads(extra_loads)
                 if clamp_enabled:
                     body.append(("valu", ("<", vec_tmp1, idx_addr, n_nodes_v)))
@@ -772,14 +773,12 @@ class KernelBuilder:
             if wrap_to_zero:
                 steps.append(("valu", ("+", block["idx"], zero_v, zero_v)))
                 return steps
+            # Optimized: compute 2*idx+1 and val&1 in parallel
             steps.extend(
                 [
+                    ("valu", ("multiply_add", block["tmp3"], block["idx"], two_v, one_v)),
                     ("valu", ("&", block["tmp1"], block["val"], one_v)),
-                    ("valu", ("+", block["tmp3"], block["tmp1"], one_v)),
-                    (
-                        "valu",
-                        ("multiply_add", block["idx"], block["idx"], two_v, block["tmp3"]),
-                    ),
+                    ("valu", ("+", block["idx"], block["tmp3"], block["tmp1"])),
                 ]
             )
             if clamp_enabled:
@@ -837,16 +836,12 @@ class KernelBuilder:
                     maybe_emit_loads(extra_loads)
                     maybe_emit_loads(extra_loads)
                 else:
+                    # Optimized: compute 2*idx+1 and val&1 in parallel
+                    body.append(("valu", ("multiply_add", block["tmp3"], block["idx"], two_v, one_v)))
                     body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
                     maybe_emit_loads(extra_loads)
-                    body.append(("valu", ("+", block["tmp3"], block["tmp1"], one_v)))
                     maybe_emit_loads(extra_loads)
-                    body.append(
-                        (
-                            "valu",
-                            ("multiply_add", block["idx"], block["idx"], two_v, block["tmp3"]),
-                        )
-                    )
+                    body.append(("valu", ("+", block["idx"], block["tmp3"], block["tmp1"])))
                     maybe_emit_loads(extra_loads)
                     if clamp_enabled:
                         body.append(("valu", ("<", block["tmp1"], block["idx"], n_nodes_v)))
@@ -949,25 +944,16 @@ class KernelBuilder:
                     drain_loads()
                     drain_loads()
                 else:
+                    # Optimized index update: compute 2*idx+1 and val&1 in parallel
+                    # Old: (val&1) -> (+1) -> (2*idx + result) [3 sequential]
+                    # New: (2*idx+1) || (val&1) -> add [2 sequential]
                     for block in group:
+                        body.append(("valu", ("multiply_add", block["tmp3"], block["idx"], two_v, one_v)))
                         body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
                     drain_loads()
-                    for block in group:
-                        body.append(("valu", ("+", block["tmp3"], block["tmp1"], one_v)))
                     drain_loads()
                     for block in group:
-                        body.append(
-                            (
-                                "valu",
-                                (
-                                    "multiply_add",
-                                    block["idx"],
-                                    block["idx"],
-                                    two_v,
-                                    block["tmp3"],
-                                ),
-                            )
-                        )
+                        body.append(("valu", ("+", block["idx"], block["tmp3"], block["tmp1"])))
                     drain_loads()
                     if clamp_enabled:
                         for block in group:

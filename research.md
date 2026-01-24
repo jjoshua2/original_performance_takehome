@@ -3,10 +3,10 @@
 ## Goal
 Reduce simulated kernel cycles (submission harness) from the baseline 147,734 toward <2,000 cycles without modifying tests.
 
-## Current Best (as of latest sweep)
-- **Cycles:** ~2,847
-- **Config:** unroll=6, load_interleave=2, schedule=stagewise
-- **Notes:** Stable across recent sweeps; alternative interleaving/block grouping did not improve.
+## Current Best (as of latest manual tuning)
+- **Cycles:** 1,764
+- **Config:** unroll=7, load_interleave=2, schedule=stagewise (with clamp skipping + small-level preload)
+- **Notes:** Manual scheduling + specialized tree-level handling and improved slot heuristics brought cycles down sharply.
 
 ## Tooling Added
 - `tools/kernel_stats.py`: instruction mix + slot utilization per engine.
@@ -26,6 +26,11 @@ Reduce simulated kernel cycles (submission harness) from the baseline 147,734 to
 - Added interleaving of pending loads within compute.
 - **Outcome:** Significant improvement; load engine better utilized.
 
+### Deep Prefetch Pipeline (Triple+ Buffer)
+- Added a configurable `prefetch_depth` knob to allow >2 buffer stages.
+- Generalized buffer allocation to use extra stages if scratch permits.
+- Implemented a pipeline that prefetches multiple future groups and drains their loads during compute.
+
 ### Unroll and Scheduling Tweaks
 - Unroll factor adjustments: 2 -> 6 (best), 8 regressed.
 - Load interleave count: 1, 2, 3 tested; **2 best**.
@@ -35,6 +40,11 @@ Reduce simulated kernel cycles (submission harness) from the baseline 147,734 to
 ### Instruction Substitutions
 - Replaced `flow vselect` with `valu multiply_add` using 0/1 masks to reduce flow slots.
 - **Outcome:** Reduced flow pressure and improved packing.
+
+### Clamp and Index Specialization
+- Skipped clamp on rounds where indices can’t overflow; wrap-round sets idx directly to 0.
+- Uniform-idx rounds use a cached `root_vec` and skip gathers entirely.
+- Small-level preload for depth 1-2 avoids per-lane gathers.
 
 ### Hash and Gather Scheduling Experiments
 - Hash-stage interleave patterns `(h1,h2,h3)` across valu ops (0..3 each): no improvement.
@@ -47,7 +57,7 @@ Reduce simulated kernel cycles (submission harness) from the baseline 147,734 to
 
 ### Hybrid sweep (kernel_hybrid_tuner)
 - Searched hash_interleave, block_group, gather_strategy
-- **Result:** All variants held at 2,847 cycles; no improvement found.
+- **Result:** Earlier sweeps held at 2,847 cycles; new sweep should include prefetch_depth and II schedule.
 
 ## Observations
 - Load engine is a bottleneck; compute can often hide load latency only with careful interleaving.
@@ -60,6 +70,7 @@ Reduce simulated kernel cycles (submission harness) from the baseline 147,734 to
 - **Resource-bound II estimate:** compute a rough minimum initiation interval from resource limits (e.g., loads/valu per iteration) and target that II with explicit issue groups.
 - **Dependency-bound II check:** identify any loop-carried dependencies (index update -> next gather) that may force II larger than resource bounds; schedule around them.
 - **Two-phase pipeline:** prefetch next iteration’s gather earlier (or prefetch deeper into future) to smooth load bursts.
+- **Deep prefetch tuning:** sweep `prefetch_depth` with II schedules and gather strategies to see if triple-buffering helps.
 - **Cross-round pipelining:** overlap the tail of one round with the start of the next when possible.
 
 ### Load/Gather Experiments

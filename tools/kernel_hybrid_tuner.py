@@ -18,7 +18,7 @@ from problem import (
     reference_kernel2,
     build_mem_image,
 )
-from perf_takehome import KernelBuilder, BASELINE
+from perf_takehome2 import KernelBuilder, BASELINE
 
 
 def run_cycles(
@@ -32,6 +32,7 @@ def run_cycles(
     block_group: int,
     gather_strategy: str,
     clamp_strategy: str,
+    prefetch_depth: int,
     seed: int,
     verify: bool,
 ) -> int:
@@ -48,6 +49,7 @@ def run_cycles(
         block_group=block_group,
         gather_strategy=gather_strategy,
         clamp_strategy=clamp_strategy,
+        prefetch_depth=prefetch_depth,
     )
     kb.build_kernel(forest.height, len(forest.values), len(inp.indices), rounds)
 
@@ -76,9 +78,10 @@ def iter_grid(
     block_group_specs: list[str],
     gather_options: list[str],
     clamp_options: list[str],
+    prefetch_depth_options: list[int],
 ):
-    for unroll, load_interleave, schedule in itertools.product(
-        unroll_options, load_interleave_options, schedule_options
+    for unroll, load_interleave, schedule, prefetch_depth in itertools.product(
+        unroll_options, load_interleave_options, schedule_options, prefetch_depth_options
     ):
         block_groups: list[int] = []
         for spec in block_group_specs:
@@ -101,6 +104,7 @@ def iter_grid(
                                     block_group,
                                     gather_strategy,
                                     clamp_strategy,
+                                    prefetch_depth,
                                 )
 
 
@@ -112,6 +116,7 @@ def iter_random(
     block_group_specs: list[str],
     gather_options: list[str],
     clamp_options: list[str],
+    prefetch_depth_options: list[int],
     trials: int,
     seed: int,
 ):
@@ -130,6 +135,7 @@ def iter_random(
         block_group = rng.choice(block_groups)
         gather_strategy = rng.choice(gather_options)
         clamp_strategy = rng.choice(clamp_options)
+        prefetch_depth = rng.choice(prefetch_depth_options)
         hash_interleave = (
             rng.choice(hash_interleave_values),
             rng.choice(hash_interleave_values),
@@ -143,6 +149,7 @@ def iter_random(
             block_group,
             gather_strategy,
             clamp_strategy,
+            prefetch_depth,
         )
 
 
@@ -157,9 +164,10 @@ def main():
     parser.add_argument("--load-interleave", default="1,2,3")
     parser.add_argument("--hash-values", default="0,1,2,3")
     parser.add_argument("--block-groups", default="1,2,3,4,unroll")
-    parser.add_argument("--schedule", default="stagewise")
+    parser.add_argument("--schedule", default="stagewise,ii:1,ii:2,ii:3,ii:4,ii:5")
     parser.add_argument("--gather-strategy", default="by_buffer")
     parser.add_argument("--clamp-strategy", default="valu")
+    parser.add_argument("--prefetch-depth", default="2,3,4")
     args = parser.parse_args()
 
     forest_height = 10
@@ -187,8 +195,14 @@ def main():
     schedule_options = parse_schedule_list(args.schedule)
     gather_options = parse_str_list(args.gather_strategy)
     clamp_options = parse_str_list(args.clamp_strategy)
+    prefetch_depth_options = parse_int_list(args.prefetch_depth)
 
-    if not unroll_options or not load_interleave_options or not hash_interleave_values:
+    if (
+        not unroll_options
+        or not load_interleave_options
+        or not hash_interleave_values
+        or not prefetch_depth_options
+    ):
         raise ValueError("unroll, load-interleave, and hash-values must be non-empty")
     if not schedule_options:
         schedule_options = ["stagewise"]
@@ -217,6 +231,7 @@ def main():
             block_group_specs,
             gather_options,
             clamp_options,
+            prefetch_depth_options,
         )
     else:
         iterator = iter_random(
@@ -227,11 +242,14 @@ def main():
             block_group_specs,
             gather_options,
             clamp_options,
+            prefetch_depth_options,
             trials=args.trials,
             seed=args.seed,
         )
 
-    top_results: list[tuple[int, int, int, str, tuple[int, int, int], int, str, str]] = []
+    top_results: list[
+        tuple[int, int, int, str, tuple[int, int, int], int, str, str, int]
+    ] = []
 
     with open(args.output, "w", newline="") as csvfile:
         writer = csv.writer(csvfile)
@@ -246,6 +264,7 @@ def main():
                 "block_group",
                 "gather_strategy",
                 "clamp_strategy",
+                "prefetch_depth",
                 "speedup",
             ]
         )
@@ -257,6 +276,7 @@ def main():
             block_group,
             gather_strategy,
             clamp_strategy,
+            prefetch_depth,
         ) in iterator:
             cycle = run_cycles(
                 forest_height,
@@ -269,6 +289,7 @@ def main():
                 block_group=block_group,
                 gather_strategy=gather_strategy,
                 clamp_strategy=clamp_strategy,
+                prefetch_depth=prefetch_depth,
                 seed=args.seed,
                 verify=args.verify,
             )
@@ -285,6 +306,7 @@ def main():
                     block_group,
                     gather_strategy,
                     clamp_strategy,
+                    prefetch_depth,
                     f"{speedup:.2f}",
                 ]
             )
@@ -300,6 +322,7 @@ def main():
                     block_group,
                     gather_strategy,
                     clamp_strategy,
+                    prefetch_depth,
                 )
             )
             top_results.sort(key=lambda row: row[0])
@@ -307,7 +330,7 @@ def main():
 
             print(
                 "unroll={} load_interleave={} schedule={} hash_interleave={} block_group={} "
-                "gather_strategy={} clamp_strategy={} cycles={} speedup={:.2f}x".format(
+                "gather_strategy={} clamp_strategy={} prefetch_depth={} cycles={} speedup={:.2f}x".format(
                     unroll,
                     load_interleave,
                     schedule,
@@ -315,6 +338,7 @@ def main():
                     block_group,
                     gather_strategy,
                     clamp_strategy,
+                    prefetch_depth,
                     cycle,
                     speedup,
                 )
@@ -330,10 +354,11 @@ def main():
         block_group,
         gather_strategy,
         clamp_strategy,
+        prefetch_depth,
     ) in top_results:
         print(
             "cycles={} unroll={} load_interleave={} schedule={} hash_interleave={} block_group={} "
-            "gather_strategy={} clamp_strategy={}".format(
+            "gather_strategy={} clamp_strategy={} prefetch_depth={}".format(
                 cycle,
                 unroll,
                 load_interleave,
@@ -342,6 +367,7 @@ def main():
                 block_group,
                 gather_strategy,
                 clamp_strategy,
+                prefetch_depth,
             )
         )
 
