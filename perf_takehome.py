@@ -457,17 +457,8 @@ class KernelBuilder:
                 node_vecs.append(node_vec)
                 self.add("valu", ("vbroadcast", node_vec, node_scalar))
 
-            diff_vecs: list[int] = []
-            for pi in range(0, level_count, 2):
-                diff_scalar = self.alloc_scratch(f"level{depth}_diff{pi}")
-                self.add("alu", ("-", diff_scalar, node_scalars[pi], node_scalars[pi + 1]))
-                diff_vec = self.alloc_scratch(f"level{depth}_diffvec{pi}", VLEN)
-                diff_vecs.append(diff_vec)
-                self.add("valu", ("vbroadcast", diff_vec, diff_scalar))
-
             small_level_info[depth] = {
                 "node_vecs": node_vecs,
-                "diff_vecs": diff_vecs,
             }
 
         # Pause instructions are matched up with yield statements in the reference
@@ -634,24 +625,24 @@ class KernelBuilder:
             if not info:
                 return False
             node_vecs = info["node_vecs"]
-            diff_vecs = info["diff_vecs"]
             if depth == 1:
                 body.append(("valu", ("&", tmp1_addr, idx_addr, one_v)))
                 body.append(
-                    ("valu", ("multiply_add", node_addr, tmp1_addr, diff_vecs[0], node_vecs[1]))
+                    ("flow", ("vselect", node_addr, tmp1_addr, node_vecs[0], node_vecs[1]))
                 )
                 return True
             if depth == 2:
                 body.append(("valu", ("<", tmp1_addr, idx_addr, five_v)))
                 body.append(("valu", ("&", tmp2_addr, idx_addr, one_v)))
                 body.append(
-                    ("valu", ("multiply_add", tmp3_addr, tmp2_addr, diff_vecs[0], node_vecs[1]))
+                    ("flow", ("vselect", node_addr, tmp2_addr, node_vecs[0], node_vecs[1]))
                 )
                 body.append(
-                    ("valu", ("multiply_add", node_addr, tmp2_addr, diff_vecs[1], node_vecs[3]))
+                    ("flow", ("vselect", tmp3_addr, tmp2_addr, node_vecs[2], node_vecs[3]))
                 )
-                body.append(("valu", ("-", tmp3_addr, tmp3_addr, node_addr)))
-                body.append(("valu", ("multiply_add", node_addr, tmp1_addr, tmp3_addr, node_addr)))
+                body.append(
+                    ("flow", ("vselect", node_addr, tmp1_addr, node_addr, tmp3_addr))
+                )
                 return True
             return False
 
