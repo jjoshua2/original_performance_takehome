@@ -41,7 +41,7 @@ from problem import (
 class KernelBuilder:
     def __init__(
         self,
-        unroll: int = 12,
+        unroll: int = 7,
         load_interleave: int = 2,
         compute_schedule: str = "stagewise",
         hash_interleave: tuple[int, int, int] | None = None,
@@ -147,7 +147,7 @@ class KernelBuilder:
                     return []
                 candidates = sorted(
                     ready_by_engine[engine],
-                    key=lambda i: (-crit[i], i),
+                    key=lambda i: (-crit[i], -len(succs[i]), -i),
                 )
                 picks = []
                 for i in candidates:
@@ -249,7 +249,10 @@ class KernelBuilder:
                     reads.add(addr)
                     writes.add(dest)
                 case ("load_offset", dest, addr, offset):
-                    reads.add(addr + offset)
+                    # The address operand is a pointer held in scratch, so the
+                    # dependency is on the base pointer itself, not adjacent
+                    # scratch locations.
+                    reads.add(addr)
                     writes.add(dest + offset)
                 case ("vload", dest, addr):
                     reads.add(addr)
@@ -414,6 +417,7 @@ class KernelBuilder:
         zero_v = self.scratch_vconst(0, "zero_v")
         one_v = self.scratch_vconst(1, "one_v")
         two_v = self.scratch_vconst(2, "two_v")
+        five_v = self.scratch_vconst(5, "five_v")
 
         forest_values_p_v = self.alloc_scratch("forest_values_p_v", VLEN)
         self.add("valu", ("vbroadcast", forest_values_p_v, self.scratch["forest_values_p"]))
@@ -426,7 +430,7 @@ class KernelBuilder:
 
         # Preload small tree levels (depths 1-2) into scratch so we can avoid
         # per-lane gathers when the index space is tiny.
-        small_level_info: dict[int, dict[str, list[int] | int]] = {}
+        small_level_info: dict[int, dict[str, list[int]]] = {}
         for depth in range(1, min(forest_height, 2) + 1):
             level_start = (1 << depth) - 1
             level_count = 1 << depth
@@ -453,18 +457,8 @@ class KernelBuilder:
                 node_vecs.append(node_vec)
                 self.add("valu", ("vbroadcast", node_vec, node_scalar))
 
-            diff_vecs: list[int] = []
-            for pi in range(0, level_count, 2):
-                diff_scalar = self.alloc_scratch(f"level{depth}_diff{pi}")
-                self.add("alu", ("-", diff_scalar, node_scalars[pi + 1], node_scalars[pi]))
-                diff_vec = self.alloc_scratch(f"level{depth}_diffvec{pi}", VLEN)
-                diff_vecs.append(diff_vec)
-                self.add("valu", ("vbroadcast", diff_vec, diff_scalar))
-
             small_level_info[depth] = {
-                "start_vec": self.scratch_vconst(level_start),
                 "node_vecs": node_vecs,
-                "diff_vecs": diff_vecs,
             }
 
         # Pause instructions are matched up with yield statements in the reference
@@ -539,18 +533,30 @@ class KernelBuilder:
             load_interleave,
         )
         block_group = self.block_group if self.block_group and self.block_group > 0 else unroll
-        tmp_sets = [
+        tmp_sets_a = [
             (vec_tmp1, vec_tmp2, vec_tmp3),
             (vec_tmp1_b, vec_tmp2_b, vec_tmp3_b),
         ]
         for ti in range(2, unroll):
-            tmp_sets.append(
+            tmp_sets_a.append(
                 (
                     self.alloc_scratch(f"vec_tmp1_{ti}", VLEN),
                     self.alloc_scratch(f"vec_tmp2_{ti}", VLEN),
                     self.alloc_scratch(f"vec_tmp3_{ti}", VLEN),
                 )
             )
+        tmp_sets_b = tmp_sets_a
+        needed_tmp_sets = unroll * 3 * VLEN
+        if unroll <= 8 and self.scratch_ptr + needed_tmp_sets <= SCRATCH_SIZE:
+            tmp_sets_b = []
+            for ti in range(unroll):
+                tmp_sets_b.append(
+                    (
+                        self.alloc_scratch(f"vec_tmp1_alt_{ti}", VLEN),
+                        self.alloc_scratch(f"vec_tmp2_alt_{ti}", VLEN),
+                        self.alloc_scratch(f"vec_tmp3_alt_{ti}", VLEN),
+                    )
+                )
 
         hash_ops = 0
         for op1, _val1, op2, op3, val3 in HASH_STAGES:
@@ -618,28 +624,25 @@ class KernelBuilder:
             info = small_level_info.get(depth)
             if not info:
                 return False
-            start_vec = info["start_vec"]
             node_vecs = info["node_vecs"]
-            diff_vecs = info["diff_vecs"]
             if depth == 1:
-                body.append(("valu", ("==", tmp1_addr, idx_addr, two_v)))
+                body.append(("valu", ("&", tmp1_addr, idx_addr, one_v)))
                 body.append(
-                    ("valu", ("multiply_add", node_addr, tmp1_addr, diff_vecs[0], node_vecs[0]))
+                    ("flow", ("vselect", node_addr, tmp1_addr, node_vecs[0], node_vecs[1]))
                 )
                 return True
             if depth == 2:
-                body.append(("valu", ("-", tmp1_addr, idx_addr, start_vec)))
-                body.append(("valu", ("&", tmp2_addr, tmp1_addr, one_v)))
-                body.append(("valu", (">>", tmp1_addr, tmp1_addr, one_v)))
-                body.append(("valu", ("&", tmp3_addr, tmp1_addr, one_v)))
+                body.append(("valu", ("<", tmp1_addr, idx_addr, five_v)))
+                body.append(("valu", ("&", tmp2_addr, idx_addr, one_v)))
                 body.append(
-                    ("valu", ("multiply_add", tmp1_addr, tmp2_addr, diff_vecs[0], node_vecs[0]))
+                    ("flow", ("vselect", node_addr, tmp2_addr, node_vecs[0], node_vecs[1]))
                 )
                 body.append(
-                    ("valu", ("multiply_add", node_addr, tmp2_addr, diff_vecs[1], node_vecs[2]))
+                    ("flow", ("vselect", tmp3_addr, tmp2_addr, node_vecs[2], node_vecs[3]))
                 )
-                body.append(("valu", ("-", tmp2_addr, node_addr, tmp1_addr)))
-                body.append(("valu", ("multiply_add", node_addr, tmp3_addr, tmp2_addr, tmp1_addr)))
+                body.append(
+                    ("flow", ("vselect", node_addr, tmp1_addr, node_addr, tmp3_addr))
+                )
                 return True
             return False
 
@@ -1076,6 +1079,8 @@ class KernelBuilder:
                     i = 0
                     cur_buffers = buf_a
                     next_buffers = buf_b
+                    cur_tmp_sets = tmp_sets_a
+                    next_tmp_sets = tmp_sets_b
                     cur_blocks = []
                     cur_gather_buffers = []
                     for u in range(unroll):
@@ -1085,7 +1090,7 @@ class KernelBuilder:
                         idx_addr = idx_base + base
                         val_addr = val_base + base
                         buf = cur_buffers[u]
-                        tmp1, tmp2, tmp3 = tmp_sets[u]
+                        tmp1, tmp2, tmp3 = cur_tmp_sets[u]
                         node_addr = buf["node"]
                         if uniform_idx_round:
                             node_addr = root_vec
@@ -1126,7 +1131,7 @@ class KernelBuilder:
                                 idx_addr = idx_base + base
                                 val_addr = val_base + base
                                 buf = next_buffers[u]
-                                tmp1, tmp2, tmp3 = tmp_sets[u]
+                                tmp1, tmp2, tmp3 = next_tmp_sets[u]
                                 node_addr = buf["node"]
                                 if uniform_idx_round:
                                     node_addr = root_vec
@@ -1168,6 +1173,7 @@ class KernelBuilder:
                             )
                         cur_blocks = next_blocks
                         cur_buffers, next_buffers = next_buffers, cur_buffers
+                        cur_tmp_sets, next_tmp_sets = next_tmp_sets, cur_tmp_sets
                         i += group_stride
 
             for i in range(vec_batch, batch_size):
