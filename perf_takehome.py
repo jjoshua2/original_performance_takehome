@@ -78,42 +78,144 @@ class KernelBuilder:
                 instrs.append({engine: [slot]})
             return instrs
 
-        instrs: list[Instruction] = []
-        current: dict[Engine, list[tuple]] = {}
-        current_reads: set[int] = set()
-        current_writes: set[int] = set()
-        engine_counts = defaultdict(int)
+        def schedule_region(region_slots: list[tuple[Engine, tuple]]):
+            if not region_slots:
+                return []
 
-        def flush():
-            nonlocal current, current_reads, current_writes, engine_counts
-            if current:
-                instrs.append(current)
-            current = {}
-            current_reads = set()
-            current_writes = set()
-            engine_counts = defaultdict(int)
+            preds: list[set[int]] = []
+            succs: list[set[int]] = []
+
+            last_writer: dict[int, int] = {}
+            readers: dict[int, set[int]] = defaultdict(set)
+
+            for idx, (engine, slot) in enumerate(region_slots):
+                r, w = self._slot_access(engine, slot)
+                preds.append(set())
+                succs.append(set())
+
+                for addr in r:
+                    lw = last_writer.get(addr)
+                    if lw is not None:
+                        preds[idx].add(lw)
+                    readers[addr].add(idx)
+
+                for addr in w:
+                    # A read-modify-write should not depend on itself.
+                    readers[addr].discard(idx)
+                    lw = last_writer.get(addr)
+                    if lw is not None:
+                        preds[idx].add(lw)
+                    if readers[addr]:
+                        preds[idx].update(readers[addr])
+                        readers[addr].clear()
+                    last_writer[addr] = idx
+
+            for idx, pred_set in enumerate(preds):
+                for p in pred_set:
+                    succs[p].add(idx)
+
+            indegree = [len(p) for p in preds]
+            indegree_topo = indegree.copy()
+            topo_ready = [i for i, d in enumerate(indegree_topo) if d == 0]
+            topo: list[int] = []
+            while topo_ready:
+                i = topo_ready.pop()
+                topo.append(i)
+                for s in succs[i]:
+                    indegree_topo[s] -= 1
+                    if indegree_topo[s] == 0:
+                        topo_ready.append(s)
+            if len(topo) != len(region_slots):
+                raise RuntimeError("Cycle detected during scheduling")
+
+            # Longest-path priority to reduce critical-path stalls.
+            crit = [1] * len(region_slots)
+            for idx in reversed(topo):
+                if succs[idx]:
+                    crit[idx] = 1 + max(crit[s] for s in succs[idx])
+
+            ready_by_engine: dict[Engine, set[int]] = defaultdict(set)
+            for idx, (engine, _slot) in enumerate(region_slots):
+                if indegree[idx] == 0:
+                    ready_by_engine[engine].add(idx)
+
+            scheduled: set[int] = set()
+            bundles: list[Instruction] = []
+
+            def take_ready(engine: Engine, limit: int, chosen: set[int]):
+                if not ready_by_engine[engine]:
+                    return []
+                candidates = sorted(
+                    ready_by_engine[engine],
+                    key=lambda i: (-crit[i], i),
+                )
+                picks = []
+                for i in candidates:
+                    if len(picks) >= limit:
+                        break
+                    if i in chosen:
+                        continue
+                    picks.append(i)
+                return picks
+
+            while len(scheduled) < len(region_slots):
+                chosen: set[int] = set()
+                bundle: Instruction = {}
+
+                for engine, limit in SLOT_LIMITS.items():
+                    if engine == "debug":
+                        continue
+                    picks = take_ready(engine, limit, chosen)
+                    if not picks:
+                        continue
+                    chosen.update(picks)
+                    bundle[engine] = [region_slots[i][1] for i in picks]
+
+                if not bundle:
+                    # Fallback: schedule the most critical ready instruction.
+                    all_ready = [
+                        i for eng_ready in ready_by_engine.values() for i in eng_ready
+                    ]
+                    if not all_ready:
+                        raise RuntimeError("No schedulable instructions found")
+                    i = max(all_ready, key=lambda j: (crit[j], -j))
+                    engine = region_slots[i][0]
+                    bundle[engine] = [region_slots[i][1]]
+                    chosen.add(i)
+
+                bundles.append(bundle)
+
+                newly_ready: list[int] = []
+                for i in chosen:
+                    engine = region_slots[i][0]
+                    ready_by_engine[engine].discard(i)
+                    scheduled.add(i)
+                    for s in succs[i]:
+                        indegree[s] -= 1
+                        if indegree[s] == 0:
+                            newly_ready.append(s)
+
+                for s in newly_ready:
+                    ready_by_engine[region_slots[s][0]].add(s)
+
+            return bundles
+
+        instrs: list[Instruction] = []
+        region: list[tuple[Engine, tuple]] = []
+
+        def flush_region():
+            nonlocal region
+            instrs.extend(schedule_region(region))
+            region = []
 
         for engine, slot in slots:
-            if engine == "debug":
-                flush()
+            if engine == "debug" or self._is_barrier(engine, slot):
+                flush_region()
                 instrs.append({engine: [slot]})
                 continue
+            region.append((engine, slot))
 
-            if self._is_barrier(engine, slot):
-                flush()
-                instrs.append({engine: [slot]})
-                continue
-
-            reads, writes = self._slot_access(engine, slot)
-            if engine_counts[engine] >= SLOT_LIMITS[engine] or reads & current_writes:
-                flush()
-
-            current.setdefault(engine, []).append(slot)
-            engine_counts[engine] += 1
-            current_reads.update(reads)
-            current_writes.update(writes)
-
-        flush()
+        flush_region()
         return instrs
 
     def _vec_range(self, base: int) -> set[int]:
@@ -419,12 +521,13 @@ class KernelBuilder:
             math.ceil(valu_ops_per_block / SLOT_LIMITS["valu"]),
             math.ceil(VLEN / SLOT_LIMITS["load"]),
         )
-        idx_update_stage = len(HASH_STAGES) + 3
-        ii_dep = idx_update_stage + 1
         ii_target = self.ii_target if self.ii_target is not None else ii_override
         if ii_target is None:
             ii_target = ii_resource
-        ii_target = max(ii_target, ii_resource, ii_dep)
+        # The II schedule staggers independent blocks; a dependency bound derived
+        # from single-block latency is overly conservative here and prevents
+        # useful overlap between loads and compute.
+        ii_target = max(ii_target, ii_resource)
 
         buf_a = [
             {
