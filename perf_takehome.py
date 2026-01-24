@@ -41,7 +41,7 @@ from problem import (
 class KernelBuilder:
     def __init__(
         self,
-        unroll: int = 6,
+        unroll: int = 12,
         load_interleave: int = 2,
         compute_schedule: str = "stagewise",
         hash_interleave: tuple[int, int, int] | None = None,
@@ -78,42 +78,144 @@ class KernelBuilder:
                 instrs.append({engine: [slot]})
             return instrs
 
-        instrs: list[Instruction] = []
-        current: dict[Engine, list[tuple]] = {}
-        current_reads: set[int] = set()
-        current_writes: set[int] = set()
-        engine_counts = defaultdict(int)
+        def schedule_region(region_slots: list[tuple[Engine, tuple]]):
+            if not region_slots:
+                return []
 
-        def flush():
-            nonlocal current, current_reads, current_writes, engine_counts
-            if current:
-                instrs.append(current)
-            current = {}
-            current_reads = set()
-            current_writes = set()
-            engine_counts = defaultdict(int)
+            preds: list[set[int]] = []
+            succs: list[set[int]] = []
+
+            last_writer: dict[int, int] = {}
+            readers: dict[int, set[int]] = defaultdict(set)
+
+            for idx, (engine, slot) in enumerate(region_slots):
+                r, w = self._slot_access(engine, slot)
+                preds.append(set())
+                succs.append(set())
+
+                for addr in r:
+                    lw = last_writer.get(addr)
+                    if lw is not None:
+                        preds[idx].add(lw)
+                    readers[addr].add(idx)
+
+                for addr in w:
+                    # A read-modify-write should not depend on itself.
+                    readers[addr].discard(idx)
+                    lw = last_writer.get(addr)
+                    if lw is not None:
+                        preds[idx].add(lw)
+                    if readers[addr]:
+                        preds[idx].update(readers[addr])
+                        readers[addr].clear()
+                    last_writer[addr] = idx
+
+            for idx, pred_set in enumerate(preds):
+                for p in pred_set:
+                    succs[p].add(idx)
+
+            indegree = [len(p) for p in preds]
+            indegree_topo = indegree.copy()
+            topo_ready = [i for i, d in enumerate(indegree_topo) if d == 0]
+            topo: list[int] = []
+            while topo_ready:
+                i = topo_ready.pop()
+                topo.append(i)
+                for s in succs[i]:
+                    indegree_topo[s] -= 1
+                    if indegree_topo[s] == 0:
+                        topo_ready.append(s)
+            if len(topo) != len(region_slots):
+                raise RuntimeError("Cycle detected during scheduling")
+
+            # Longest-path priority to reduce critical-path stalls.
+            crit = [1] * len(region_slots)
+            for idx in reversed(topo):
+                if succs[idx]:
+                    crit[idx] = 1 + max(crit[s] for s in succs[idx])
+
+            ready_by_engine: dict[Engine, set[int]] = defaultdict(set)
+            for idx, (engine, _slot) in enumerate(region_slots):
+                if indegree[idx] == 0:
+                    ready_by_engine[engine].add(idx)
+
+            scheduled: set[int] = set()
+            bundles: list[Instruction] = []
+
+            def take_ready(engine: Engine, limit: int, chosen: set[int]):
+                if not ready_by_engine[engine]:
+                    return []
+                candidates = sorted(
+                    ready_by_engine[engine],
+                    key=lambda i: (-crit[i], i),
+                )
+                picks = []
+                for i in candidates:
+                    if len(picks) >= limit:
+                        break
+                    if i in chosen:
+                        continue
+                    picks.append(i)
+                return picks
+
+            while len(scheduled) < len(region_slots):
+                chosen: set[int] = set()
+                bundle: Instruction = {}
+
+                for engine, limit in SLOT_LIMITS.items():
+                    if engine == "debug":
+                        continue
+                    picks = take_ready(engine, limit, chosen)
+                    if not picks:
+                        continue
+                    chosen.update(picks)
+                    bundle[engine] = [region_slots[i][1] for i in picks]
+
+                if not bundle:
+                    # Fallback: schedule the most critical ready instruction.
+                    all_ready = [
+                        i for eng_ready in ready_by_engine.values() for i in eng_ready
+                    ]
+                    if not all_ready:
+                        raise RuntimeError("No schedulable instructions found")
+                    i = max(all_ready, key=lambda j: (crit[j], -j))
+                    engine = region_slots[i][0]
+                    bundle[engine] = [region_slots[i][1]]
+                    chosen.add(i)
+
+                bundles.append(bundle)
+
+                newly_ready: list[int] = []
+                for i in chosen:
+                    engine = region_slots[i][0]
+                    ready_by_engine[engine].discard(i)
+                    scheduled.add(i)
+                    for s in succs[i]:
+                        indegree[s] -= 1
+                        if indegree[s] == 0:
+                            newly_ready.append(s)
+
+                for s in newly_ready:
+                    ready_by_engine[region_slots[s][0]].add(s)
+
+            return bundles
+
+        instrs: list[Instruction] = []
+        region: list[tuple[Engine, tuple]] = []
+
+        def flush_region():
+            nonlocal region
+            instrs.extend(schedule_region(region))
+            region = []
 
         for engine, slot in slots:
-            if engine == "debug":
-                flush()
+            if engine == "debug" or self._is_barrier(engine, slot):
+                flush_region()
                 instrs.append({engine: [slot]})
                 continue
+            region.append((engine, slot))
 
-            if self._is_barrier(engine, slot):
-                flush()
-                instrs.append({engine: [slot]})
-                continue
-
-            reads, writes = self._slot_access(engine, slot)
-            if engine_counts[engine] >= SLOT_LIMITS[engine] or reads & current_writes:
-                flush()
-
-            current.setdefault(engine, []).append(slot)
-            engine_counts[engine] += 1
-            current_reads.update(reads)
-            current_writes.update(writes)
-
-        flush()
+        flush_region()
         return instrs
 
     def _vec_range(self, base: int) -> set[int]:
@@ -312,6 +414,7 @@ class KernelBuilder:
         zero_v = self.scratch_vconst(0, "zero_v")
         one_v = self.scratch_vconst(1, "one_v")
         two_v = self.scratch_vconst(2, "two_v")
+        five_v = self.scratch_vconst(5, "five_v")
 
         forest_values_p_v = self.alloc_scratch("forest_values_p_v", VLEN)
         self.add("valu", ("vbroadcast", forest_values_p_v, self.scratch["forest_values_p"]))
@@ -321,6 +424,48 @@ class KernelBuilder:
         self.add("load", ("load", root_val, self.scratch["forest_values_p"]))
         root_vec = self.alloc_scratch("root_vec", VLEN)
         self.add("valu", ("vbroadcast", root_vec, root_val))
+
+        # Preload small tree levels (depths 1-2) into scratch so we can avoid
+        # per-lane gathers when the index space is tiny.
+        small_level_info: dict[int, dict[str, list[int]]] = {}
+        for depth in range(1, min(forest_height, 2) + 1):
+            level_start = (1 << depth) - 1
+            level_count = 1 << depth
+            start_const = self.scratch_const(level_start)
+            level_base = self.alloc_scratch(f"level{depth}_base")
+            self.add(
+                "alu",
+                ("+", level_base, self.scratch["forest_values_p"], start_const),
+            )
+            level_ptr = self.alloc_scratch(f"level{depth}_ptr")
+            self.add("alu", ("+", level_ptr, level_base, zero_const))
+
+            node_scalars: list[int] = []
+            for ni in range(level_count):
+                node_scalar = self.alloc_scratch(f"level{depth}_node{ni}")
+                node_scalars.append(node_scalar)
+                self.add("load", ("load", node_scalar, level_ptr))
+                if ni + 1 < level_count:
+                    self.add("flow", ("add_imm", level_ptr, level_ptr, 1))
+
+            node_vecs: list[int] = []
+            for ni, node_scalar in enumerate(node_scalars):
+                node_vec = self.alloc_scratch(f"level{depth}_vec{ni}", VLEN)
+                node_vecs.append(node_vec)
+                self.add("valu", ("vbroadcast", node_vec, node_scalar))
+
+            diff_vecs: list[int] = []
+            for pi in range(0, level_count, 2):
+                diff_scalar = self.alloc_scratch(f"level{depth}_diff{pi}")
+                self.add("alu", ("-", diff_scalar, node_scalars[pi], node_scalars[pi + 1]))
+                diff_vec = self.alloc_scratch(f"level{depth}_diffvec{pi}", VLEN)
+                diff_vecs.append(diff_vec)
+                self.add("valu", ("vbroadcast", diff_vec, diff_scalar))
+
+            small_level_info[depth] = {
+                "node_vecs": node_vecs,
+                "diff_vecs": diff_vecs,
+            }
 
         # Pause instructions are matched up with yield statements in the reference
         # kernel to let you debug at intermediate steps. The testing harness in this
@@ -419,12 +564,13 @@ class KernelBuilder:
             math.ceil(valu_ops_per_block / SLOT_LIMITS["valu"]),
             math.ceil(VLEN / SLOT_LIMITS["load"]),
         )
-        idx_update_stage = len(HASH_STAGES) + 3
-        ii_dep = idx_update_stage + 1
         ii_target = self.ii_target if self.ii_target is not None else ii_override
         if ii_target is None:
             ii_target = ii_resource
-        ii_target = max(ii_target, ii_resource, ii_dep)
+        # The II schedule staggers independent blocks; a dependency bound derived
+        # from single-block latency is overly conservative here and prevents
+        # useful overlap between loads and compute.
+        ii_target = max(ii_target, ii_resource)
 
         buf_a = [
             {
@@ -467,6 +613,32 @@ class KernelBuilder:
                 for lane in range(VLEN)
                 for buf in buffers
             ]
+
+        def emit_small_level_node(node_addr, idx_addr, depth, tmp1_addr, tmp2_addr, tmp3_addr):
+            info = small_level_info.get(depth)
+            if not info:
+                return False
+            node_vecs = info["node_vecs"]
+            diff_vecs = info["diff_vecs"]
+            if depth == 1:
+                body.append(("valu", ("&", tmp1_addr, idx_addr, one_v)))
+                body.append(
+                    ("valu", ("multiply_add", node_addr, tmp1_addr, diff_vecs[0], node_vecs[1]))
+                )
+                return True
+            if depth == 2:
+                body.append(("valu", ("<", tmp1_addr, idx_addr, five_v)))
+                body.append(("valu", ("&", tmp2_addr, idx_addr, one_v)))
+                body.append(
+                    ("valu", ("multiply_add", tmp3_addr, tmp2_addr, diff_vecs[0], node_vecs[1]))
+                )
+                body.append(
+                    ("valu", ("multiply_add", node_addr, tmp2_addr, diff_vecs[1], node_vecs[3]))
+                )
+                body.append(("valu", ("-", tmp3_addr, tmp3_addr, node_addr)))
+                body.append(("valu", ("multiply_add", node_addr, tmp1_addr, tmp3_addr, node_addr)))
+                return True
+            return False
 
         def maybe_emit_loads(extra_loads, count: int | None = None):
             if count is None:
@@ -826,8 +998,10 @@ class KernelBuilder:
 
         wrap_period = forest_height + 1
         for round in range(rounds):
-            uniform_idx_round = round % wrap_period == 0
-            wrap_to_zero = self.skip_clamp_rounds and (round % wrap_period == forest_height)
+            depth = round % wrap_period
+            uniform_idx_round = depth == 0
+            small_level_round = (not uniform_idx_round) and depth in small_level_info
+            wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
             clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
             if debug:
                 for i in range(0, vec_batch, VLEN):
@@ -912,6 +1086,8 @@ class KernelBuilder:
                         node_addr = buf["node"]
                         if uniform_idx_round:
                             node_addr = root_vec
+                        elif small_level_round:
+                            emit_small_level_node(node_addr, idx_addr, depth, tmp1, tmp2, tmp3)
                         else:
                             prefetch(buf, idx_addr)
                             if gather_strategy == "round_robin":
@@ -951,6 +1127,10 @@ class KernelBuilder:
                                 node_addr = buf["node"]
                                 if uniform_idx_round:
                                     node_addr = root_vec
+                                elif small_level_round:
+                                    emit_small_level_node(
+                                        node_addr, idx_addr, depth, tmp1, tmp2, tmp3
+                                    )
                                 else:
                                     prefetch(buf, idx_addr)
                                     if gather_strategy == "round_robin":
