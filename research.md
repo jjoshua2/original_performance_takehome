@@ -57,6 +57,8 @@ Reduce simulated kernel cycles (submission harness) from the baseline 147,734 to
 ## Ideas Still To Do
 ### Scheduling / Pipelining
 - **Modulo scheduling style search:** use a fixed initiation interval to overlap iterations more systematically (software pipelining concept).
+- **Resource-bound II estimate:** compute a rough minimum initiation interval from resource limits (e.g., loads/valu per iteration) and target that II with explicit issue groups.
+- **Dependency-bound II check:** identify any loop-carried dependencies (index update -> next gather) that may force II larger than resource bounds; schedule around them.
 - **Two-phase pipeline:** prefetch next iteration’s gather earlier (or prefetch deeper into future) to smooth load bursts.
 - **Cross-round pipelining:** overlap the tail of one round with the start of the next when possible.
 
@@ -88,6 +90,10 @@ python tools\kernel_hybrid_tuner.py --mode grid --unroll 4,5,6,7,8 --load-interl
 ## References (Scheduling / Software Pipelining)
 - Basic instruction scheduling + software pipelining overview (ramp-up/ramp-down, overlap iterations, modulo scheduling):
   https://www.lighterra.com/papers/basicinstructionscheduling/
+- TI C7000 optimization guide (initiation interval, resource vs dependency bounds for software pipelining):
+  https://software-dl.ti.com/codegen/docs/c7000/optimization_guide/5_understand_opt/compopt_under_pipelining.html
+- Modulo scheduling overview (MII/II, prolog/kernel/epilog structure):
+  https://lirui-shanghaitech.github.io/2021/03/28/modulo-scheduling/
 
 - Documentation of this problem:
   https://trirpi.github.io/posts/anthropic-performance-takehome/

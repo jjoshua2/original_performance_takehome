@@ -17,6 +17,7 @@ We recommend you look through problem.py next.
 """
 
 from collections import defaultdict
+import math
 import random
 import unittest
 
@@ -46,6 +47,9 @@ class KernelBuilder:
         hash_interleave: tuple[int, int, int] | None = None,
         block_group: int | None = None,
         gather_strategy: str = "by_buffer",
+        ii_target: int | None = None,
+        clamp_strategy: str = "valu",
+        skip_clamp_rounds: bool = True,
     ):
         self.instrs = []
         self.scratch = {}
@@ -59,6 +63,9 @@ class KernelBuilder:
         self.hash_interleave = hash_interleave
         self.block_group = block_group
         self.gather_strategy = gather_strategy
+        self.ii_target = ii_target
+        self.clamp_strategy = clamp_strategy
+        self.skip_clamp_rounds = skip_clamp_rounds
 
     def debug_info(self):
         return DebugInfo(scratch_map=self.scratch_debug)
@@ -181,6 +188,11 @@ class KernelBuilder:
                     writes.add(dest)
         return reads, writes
 
+    def _hash_fuse_mul_const(self, op1: str, op2: str, op3: str, shift: int) -> int | None:
+        if op1 == "+" and op2 == "+" and op3 == "<<":
+            return 1 + (1 << shift)
+        return None
+
     def _is_barrier(self, engine: Engine, slot: tuple) -> bool:
         if engine != "flow":
             return False
@@ -233,13 +245,28 @@ class KernelBuilder:
         slots = []
 
         for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-            slots.append(
-                ("valu", (op1, tmp1, val_hash_addr, self.scratch_vconst(val1)))
-            )
-            slots.append(
-                ("valu", (op3, tmp2, val_hash_addr, self.scratch_vconst(val3)))
-            )
-            slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
+            mul_const = self._hash_fuse_mul_const(op1, op2, op3, val3)
+            if mul_const is not None:
+                slots.append(
+                    (
+                        "valu",
+                        (
+                            "multiply_add",
+                            val_hash_addr,
+                            val_hash_addr,
+                            self.scratch_vconst(mul_const),
+                            self.scratch_vconst(val1),
+                        ),
+                    )
+                )
+            else:
+                slots.append(
+                    ("valu", (op1, tmp1, val_hash_addr, self.scratch_vconst(val1)))
+                )
+                slots.append(
+                    ("valu", (op3, tmp2, val_hash_addr, self.scratch_vconst(val3)))
+                )
+                slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
             if debug and round is not None:
                 keys = [
                     (round, base_i + lane, "hash_stage", hi) for lane in range(lanes)
@@ -290,6 +317,10 @@ class KernelBuilder:
         self.add("valu", ("vbroadcast", forest_values_p_v, self.scratch["forest_values_p"]))
         n_nodes_v = self.alloc_scratch("n_nodes_v", VLEN)
         self.add("valu", ("vbroadcast", n_nodes_v, self.scratch["n_nodes"]))
+        root_val = self.alloc_scratch("root_val")
+        self.add("load", ("load", root_val, self.scratch["forest_values_p"]))
+        root_vec = self.alloc_scratch("root_vec", VLEN)
+        self.add("valu", ("vbroadcast", root_vec, root_val))
 
         # Pause instructions are matched up with yield statements in the reference
         # kernel to let you debug at intermediate steps. The testing harness in this
@@ -338,10 +369,25 @@ class KernelBuilder:
 
         unroll = self.unroll
         load_interleave = self.load_interleave
-        compute_schedule = self.compute_schedule.lower()
+        compute_schedule_raw = self.compute_schedule.lower()
+        ii_override = None
+        compute_schedule = compute_schedule_raw
+        if compute_schedule_raw.startswith("ii"):
+            compute_schedule = "ii"
+            tail = compute_schedule_raw[2:]
+            if tail.startswith((":", "=", "-")):
+                tail = tail[1:]
+            if tail:
+                try:
+                    ii_override = int(tail)
+                except ValueError:
+                    ii_override = None
         gather_strategy = self.gather_strategy.lower()
         if gather_strategy not in {"by_buffer", "round_robin"}:
             gather_strategy = "by_buffer"
+        clamp_strategy = self.clamp_strategy.lower()
+        if clamp_strategy not in {"valu", "flow"}:
+            clamp_strategy = "valu"
         hash_interleave = self.hash_interleave or (
             load_interleave,
             load_interleave,
@@ -360,6 +406,25 @@ class KernelBuilder:
                     self.alloc_scratch(f"vec_tmp3_{ti}", VLEN),
                 )
             )
+
+        hash_ops = 0
+        for op1, _val1, op2, op3, val3 in HASH_STAGES:
+            if self._hash_fuse_mul_const(op1, op2, op3, val3) is not None:
+                hash_ops += 1
+            else:
+                hash_ops += 3
+        clamp_valu_ops = 4 if clamp_strategy == "flow" else 5
+        valu_ops_per_block = 1 + hash_ops + clamp_valu_ops
+        ii_resource = max(
+            math.ceil(valu_ops_per_block / SLOT_LIMITS["valu"]),
+            math.ceil(VLEN / SLOT_LIMITS["load"]),
+        )
+        idx_update_stage = len(HASH_STAGES) + 3
+        ii_dep = idx_update_stage + 1
+        ii_target = self.ii_target if self.ii_target is not None else ii_override
+        if ii_target is None:
+            ii_target = ii_resource
+        ii_target = max(ii_target, ii_resource, ii_dep)
 
         buf_a = [
             {
@@ -416,16 +481,33 @@ class KernelBuilder:
         ):
             h1, h2, h3 = hash_interleave
             for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-                body.append(
-                    ("valu", (op1, tmp1_addr, val_addr, self.scratch_vconst(val1)))
-                )
-                maybe_emit_loads(extra_loads, h1)
-                body.append(
-                    ("valu", (op3, tmp2_addr, val_addr, self.scratch_vconst(val3)))
-                )
-                maybe_emit_loads(extra_loads, h2)
-                body.append(("valu", (op2, val_addr, tmp1_addr, tmp2_addr)))
-                maybe_emit_loads(extra_loads, h3)
+                mul_const = self._hash_fuse_mul_const(op1, op2, op3, val3)
+                if mul_const is not None:
+                    maybe_emit_loads(extra_loads, h1)
+                    body.append(
+                        (
+                            "valu",
+                            (
+                                "multiply_add",
+                                val_addr,
+                                val_addr,
+                                self.scratch_vconst(mul_const),
+                                self.scratch_vconst(val1),
+                            ),
+                        )
+                    )
+                    maybe_emit_loads(extra_loads, h2 + h3)
+                else:
+                    body.append(
+                        ("valu", (op1, tmp1_addr, val_addr, self.scratch_vconst(val1)))
+                    )
+                    maybe_emit_loads(extra_loads, h1)
+                    body.append(
+                        ("valu", (op3, tmp2_addr, val_addr, self.scratch_vconst(val3)))
+                    )
+                    maybe_emit_loads(extra_loads, h2)
+                    body.append(("valu", (op2, val_addr, tmp1_addr, tmp2_addr)))
+                    maybe_emit_loads(extra_loads, h3)
                 if debug:
                     keys = [
                         (round_idx, base_i + lane, "hash_stage", hi)
@@ -433,25 +515,132 @@ class KernelBuilder:
                     ]
                     body.append(("debug", ("vcompare", val_addr, keys)))
 
-        def emit_compute(idx_addr, val_addr, node_addr, round_idx, base_i, extra_loads):
+        def emit_compute(
+            idx_addr,
+            val_addr,
+            node_addr,
+            round_idx,
+            base_i,
+            extra_loads,
+            clamp_enabled,
+            wrap_to_zero,
+        ):
             body.append(("valu", ("^", val_addr, val_addr, node_addr)))
             emit_hash_vec_interleaved(
                 val_addr, vec_tmp1, vec_tmp2, round_idx, base_i, VLEN, extra_loads
             )
-            body.append(("valu", ("&", vec_tmp1, val_addr, one_v)))
-            maybe_emit_loads(extra_loads)
-            body.append(("valu", ("+", vec_tmp3, vec_tmp1, one_v)))
-            maybe_emit_loads(extra_loads)
-            body.append(("valu", ("multiply_add", idx_addr, idx_addr, two_v, vec_tmp3)))
-            maybe_emit_loads(extra_loads)
-            body.append(("valu", ("<", vec_tmp1, idx_addr, n_nodes_v)))
-            maybe_emit_loads(extra_loads)
-            body.append(("valu", ("multiply_add", idx_addr, idx_addr, vec_tmp1, zero_v)))
+            if wrap_to_zero:
+                maybe_emit_loads(extra_loads)
+                maybe_emit_loads(extra_loads)
+                body.append(("valu", ("+", idx_addr, zero_v, zero_v)))
+                maybe_emit_loads(extra_loads)
+                maybe_emit_loads(extra_loads)
+            else:
+                body.append(("valu", ("&", vec_tmp1, val_addr, one_v)))
+                maybe_emit_loads(extra_loads)
+                body.append(("valu", ("+", vec_tmp3, vec_tmp1, one_v)))
+                maybe_emit_loads(extra_loads)
+                body.append(("valu", ("multiply_add", idx_addr, idx_addr, two_v, vec_tmp3)))
+                maybe_emit_loads(extra_loads)
+                if clamp_enabled:
+                    body.append(("valu", ("<", vec_tmp1, idx_addr, n_nodes_v)))
+                    maybe_emit_loads(extra_loads)
+                    if clamp_strategy == "flow":
+                        body.append(("flow", ("vselect", idx_addr, vec_tmp1, idx_addr, zero_v)))
+                    else:
+                        body.append(("valu", ("multiply_add", idx_addr, idx_addr, vec_tmp1, zero_v)))
+                else:
+                    maybe_emit_loads(extra_loads)
             if extra_loads:
                 body.extend(extra_loads)
                 extra_loads.clear()
 
-        def emit_compute_blockwise(blocks, extra_loads):
+        def build_block_steps(block, clamp_enabled, wrap_to_zero):
+            steps = [("valu", ("^", block["val"], block["val"], block["node"]))]
+            for op1, val1, op2, op3, val3 in HASH_STAGES:
+                mul_const = self._hash_fuse_mul_const(op1, op2, op3, val3)
+                if mul_const is not None:
+                    steps.append(
+                        (
+                            "valu",
+                            (
+                                "multiply_add",
+                                block["val"],
+                                block["val"],
+                                self.scratch_vconst(mul_const),
+                                self.scratch_vconst(val1),
+                            ),
+                        )
+                    )
+                else:
+                    steps.append(
+                        (
+                            "valu",
+                            (op1, block["tmp1"], block["val"], self.scratch_vconst(val1)),
+                        )
+                    )
+                    steps.append(
+                        (
+                            "valu",
+                            (op3, block["tmp2"], block["val"], self.scratch_vconst(val3)),
+                        )
+                    )
+                    steps.append(
+                        (
+                            "valu",
+                            (op2, block["val"], block["tmp1"], block["tmp2"]),
+                        )
+                    )
+            if wrap_to_zero:
+                steps.append(("valu", ("+", block["idx"], zero_v, zero_v)))
+                return steps
+            steps.extend(
+                [
+                    ("valu", ("&", block["tmp1"], block["val"], one_v)),
+                    ("valu", ("+", block["tmp3"], block["tmp1"], one_v)),
+                    (
+                        "valu",
+                        ("multiply_add", block["idx"], block["idx"], two_v, block["tmp3"]),
+                    ),
+                ]
+            )
+            if clamp_enabled:
+                steps.append(("valu", ("<", block["tmp1"], block["idx"], n_nodes_v)))
+                if clamp_strategy == "flow":
+                    steps.append(
+                        (
+                            "flow",
+                            ("vselect", block["idx"], block["tmp1"], block["idx"], zero_v),
+                        )
+                    )
+                else:
+                    steps.append(
+                        (
+                            "valu",
+                            ("multiply_add", block["idx"], block["idx"], block["tmp1"], zero_v),
+                        )
+                    )
+            return steps
+
+        def emit_compute_ii(blocks, extra_loads, clamp_enabled, wrap_to_zero):
+            load_spread = max(load_interleave, math.ceil(VLEN / ii_target))
+            steps_by_block = [
+                build_block_steps(block, clamp_enabled, wrap_to_zero) for block in blocks
+            ]
+            max_steps = max(len(steps) for steps in steps_by_block)
+            total_phases = max_steps + ii_target * (len(blocks) - 1)
+            for phase in range(total_phases):
+                for block_idx, steps in enumerate(steps_by_block):
+                    start = block_idx * ii_target
+                    step_idx = phase - start
+                    if 0 <= step_idx < len(steps):
+                        body.append(steps[step_idx])
+                maybe_emit_loads(extra_loads, load_spread)
+            if extra_loads:
+                body.extend(extra_loads)
+                extra_loads.clear()
+
+        def emit_compute_blockwise(blocks, extra_loads, clamp_enabled, wrap_to_zero):
             for block in blocks:
                 body.append(("valu", ("^", block["val"], block["val"], block["node"])))
                 emit_hash_vec_interleaved(
@@ -463,25 +652,55 @@ class KernelBuilder:
                     VLEN,
                     extra_loads,
                 )
-                body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
-                maybe_emit_loads(extra_loads)
-                body.append(("valu", ("+", block["tmp3"], block["tmp1"], one_v)))
-                maybe_emit_loads(extra_loads)
-                body.append(
-                    (
-                        "valu",
-                        ("multiply_add", block["idx"], block["idx"], two_v, block["tmp3"]),
+                if wrap_to_zero:
+                    maybe_emit_loads(extra_loads)
+                    maybe_emit_loads(extra_loads)
+                    body.append(("valu", ("+", block["idx"], zero_v, zero_v)))
+                    maybe_emit_loads(extra_loads)
+                    maybe_emit_loads(extra_loads)
+                else:
+                    body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                    maybe_emit_loads(extra_loads)
+                    body.append(("valu", ("+", block["tmp3"], block["tmp1"], one_v)))
+                    maybe_emit_loads(extra_loads)
+                    body.append(
+                        (
+                            "valu",
+                            ("multiply_add", block["idx"], block["idx"], two_v, block["tmp3"]),
+                        )
                     )
-                )
-                maybe_emit_loads(extra_loads)
-                body.append(("valu", ("<", block["tmp1"], block["idx"], n_nodes_v)))
-                maybe_emit_loads(extra_loads)
-                body.append(
-                    (
-                        "valu",
-                        ("multiply_add", block["idx"], block["idx"], block["tmp1"], zero_v),
-                    )
-                )
+                    maybe_emit_loads(extra_loads)
+                    if clamp_enabled:
+                        body.append(("valu", ("<", block["tmp1"], block["idx"], n_nodes_v)))
+                        maybe_emit_loads(extra_loads)
+                        if clamp_strategy == "flow":
+                            body.append(
+                                (
+                                    "flow",
+                                    (
+                                        "vselect",
+                                        block["idx"],
+                                        block["tmp1"],
+                                        block["idx"],
+                                        zero_v,
+                                    ),
+                                )
+                            )
+                        else:
+                            body.append(
+                                (
+                                    "valu",
+                                    (
+                                        "multiply_add",
+                                        block["idx"],
+                                        block["idx"],
+                                        block["tmp1"],
+                                        zero_v,
+                                    ),
+                                )
+                            )
+                    else:
+                        maybe_emit_loads(extra_loads)
             if extra_loads:
                 body.extend(extra_loads)
                 extra_loads.clear()
@@ -493,7 +712,7 @@ class KernelBuilder:
             for gi in range(0, len(blocks), block_group):
                 yield blocks[gi : gi + block_group]
 
-        def emit_compute_interleaved(blocks, extra_loads):
+        def emit_compute_interleaved(blocks, extra_loads, clamp_enabled, wrap_to_zero):
             def drain_loads(count: int = load_interleave):
                 maybe_emit_loads(extra_loads, count)
             for group in iter_block_groups(blocks):
@@ -502,6 +721,23 @@ class KernelBuilder:
                 drain_loads()
 
                 for op1, val1, op2, op3, val3 in HASH_STAGES:
+                    mul_const = self._hash_fuse_mul_const(op1, op2, op3, val3)
+                    if mul_const is not None:
+                        for block in group:
+                            body.append(
+                                (
+                                    "valu",
+                                    (
+                                        "multiply_add",
+                                        block["val"],
+                                        block["val"],
+                                        self.scratch_vconst(mul_const),
+                                        self.scratch_vconst(val1),
+                                    ),
+                                )
+                            )
+                        drain_loads()
+                        continue
                     for block in group:
                         body.append(
                             (
@@ -520,34 +756,61 @@ class KernelBuilder:
                     drain_loads()
                     for block in group:
                         body.append(
-                            ("valu", (op2, block["val"], block["tmp1"], block["tmp2"]))
+                            (
+                                "valu",
+                                (op2, block["val"], block["tmp1"], block["tmp2"]),
+                            )
                         )
                     drain_loads()
 
-                for block in group:
-                    body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
-                drain_loads()
-                for block in group:
-                    body.append(("valu", ("+", block["tmp3"], block["tmp1"], one_v)))
-                drain_loads()
-                for block in group:
-                    body.append(
-                        (
-                            "valu",
-                            ("multiply_add", block["idx"], block["idx"], two_v, block["tmp3"]),
+                if wrap_to_zero:
+                    drain_loads()
+                    drain_loads()
+                    for block in group:
+                        body.append(("valu", ("+", block["idx"], zero_v, zero_v)))
+                    drain_loads()
+                    drain_loads()
+                else:
+                    for block in group:
+                        body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                    drain_loads()
+                    for block in group:
+                        body.append(("valu", ("+", block["tmp3"], block["tmp1"], one_v)))
+                    drain_loads()
+                    for block in group:
+                        body.append(
+                            (
+                                "valu",
+                                (
+                                    "multiply_add",
+                                    block["idx"],
+                                    block["idx"],
+                                    two_v,
+                                    block["tmp3"],
+                                ),
+                            )
                         )
-                    )
-                drain_loads()
-                for block in group:
-                    body.append(("valu", ("<", block["tmp1"], block["idx"], n_nodes_v)))
-                drain_loads()
-                for block in group:
-                    body.append(
-                        (
-                            "valu",
-                            ("multiply_add", block["idx"], block["idx"], block["tmp1"], zero_v),
-                        )
-                    )
+                    drain_loads()
+                    if clamp_enabled:
+                        for block in group:
+                            body.append(("valu", ("<", block["tmp1"], block["idx"], n_nodes_v)))
+                        drain_loads()
+                        for block in group:
+                            body.append(
+                                (
+                                    "valu",
+                                    (
+                                        "multiply_add",
+                                        block["idx"],
+                                        block["idx"],
+                                        block["tmp1"],
+                                        zero_v,
+                                    ),
+                                )
+                            )
+                    else:
+                        drain_loads()
+                        drain_loads()
                 if extra_loads:
                     body.extend(extra_loads)
                     extra_loads.clear()
@@ -557,12 +820,15 @@ class KernelBuilder:
                 i_const = self.scratch_const(i)
                 idx_addr = idx_base + i
                 val_addr = val_base + i
-                body.append(("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("vload", idx_addr, tmp_addr_idx)))
+                body.append(("valu", ("+", idx_addr, zero_v, zero_v)))
                 body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
                 body.append(("load", ("vload", val_addr, tmp_addr_val)))
 
+        wrap_period = forest_height + 1
         for round in range(rounds):
+            uniform_idx_round = round % wrap_period == 0
+            wrap_to_zero = self.skip_clamp_rounds and (round % wrap_period == forest_height)
+            clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
             if debug:
                 for i in range(0, vec_batch, VLEN):
                     i_const = self.scratch_const(i)
@@ -643,22 +909,30 @@ class KernelBuilder:
                         val_addr = val_base + base
                         buf = cur_buffers[u]
                         tmp1, tmp2, tmp3 = tmp_sets[u]
-                        prefetch(buf, idx_addr)
-                        if gather_strategy == "round_robin":
-                            cur_gather_buffers.append(buf)
+                        node_addr = buf["node"]
+                        if uniform_idx_round:
+                            node_addr = root_vec
                         else:
-                            body.extend(gather_list(buf))
+                            prefetch(buf, idx_addr)
+                            if gather_strategy == "round_robin":
+                                cur_gather_buffers.append(buf)
+                            else:
+                                body.extend(gather_list(buf))
                         cur_blocks.append(
                             {
                                 "idx": idx_addr,
                                 "val": val_addr,
-                                "node": buf["node"],
+                                "node": node_addr,
                                 "tmp1": tmp1,
                                 "tmp2": tmp2,
                                 "tmp3": tmp3,
                             }
                         )
-                    if gather_strategy == "round_robin" and cur_gather_buffers:
+                    if (
+                        not uniform_idx_round
+                        and gather_strategy == "round_robin"
+                        and cur_gather_buffers
+                    ):
                         body.extend(gather_list_round_robin(cur_gather_buffers))
                     i += group_stride
                     while cur_blocks:
@@ -674,27 +948,41 @@ class KernelBuilder:
                                 val_addr = val_base + base
                                 buf = next_buffers[u]
                                 tmp1, tmp2, tmp3 = tmp_sets[u]
-                                prefetch(buf, idx_addr)
-                                if gather_strategy == "round_robin":
-                                    next_gather_buffers.append(buf)
+                                node_addr = buf["node"]
+                                if uniform_idx_round:
+                                    node_addr = root_vec
                                 else:
-                                    extra_loads.extend(gather_list(buf))
+                                    prefetch(buf, idx_addr)
+                                    if gather_strategy == "round_robin":
+                                        next_gather_buffers.append(buf)
+                                    else:
+                                        extra_loads.extend(gather_list(buf))
                                 next_blocks.append(
                                     {
                                         "idx": idx_addr,
                                         "val": val_addr,
-                                        "node": buf["node"],
+                                        "node": node_addr,
                                         "tmp1": tmp1,
                                         "tmp2": tmp2,
                                         "tmp3": tmp3,
                                     }
                                 )
-                            if gather_strategy == "round_robin" and next_gather_buffers:
+                            if (
+                                not uniform_idx_round
+                                and gather_strategy == "round_robin"
+                                and next_gather_buffers
+                            ):
                                 extra_loads.extend(gather_list_round_robin(next_gather_buffers))
                         if compute_schedule == "blockwise":
-                            emit_compute_blockwise(cur_blocks, extra_loads)
+                            emit_compute_blockwise(
+                                cur_blocks, extra_loads, clamp_enabled, wrap_to_zero
+                            )
+                        elif compute_schedule == "ii":
+                            emit_compute_ii(cur_blocks, extra_loads, clamp_enabled, wrap_to_zero)
                         else:
-                            emit_compute_interleaved(cur_blocks, extra_loads)
+                            emit_compute_interleaved(
+                                cur_blocks, extra_loads, clamp_enabled, wrap_to_zero
+                            )
                         cur_blocks = next_blocks
                         cur_buffers, next_buffers = next_buffers, cur_buffers
                         i += group_stride
