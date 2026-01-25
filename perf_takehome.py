@@ -918,14 +918,13 @@ class KernelBuilder:
                                 (op1, block["tmp1"], block["val"], self.scratch_vconst(val1)),
                             )
                         )
-                    drain_loads()
-                    for block in group:
                         body.append(
                             (
                                 "valu",
                                 (op3, block["tmp2"], block["val"], self.scratch_vconst(val3)),
                             )
                         )
+                    drain_loads()
                     drain_loads()
                     for block in group:
                         body.append(
@@ -945,12 +944,12 @@ class KernelBuilder:
                     drain_loads()
                 else:
                     # Optimized index update: compute 2*idx+1 and val&1 in parallel
-                    # Old: (val&1) -> (+1) -> (2*idx + result) [3 sequential]
-                    # New: (2*idx+1) || (val&1) -> add [2 sequential]
+                    # Emit all multiply_adds first, then all &s for better batching
                     for block in group:
                         body.append(("valu", ("multiply_add", block["tmp3"], block["idx"], two_v, one_v)))
-                        body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
                     drain_loads()
+                    for block in group:
+                        body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
                     drain_loads()
                     for block in group:
                         body.append(("valu", ("+", block["idx"], block["tmp3"], block["tmp1"])))
