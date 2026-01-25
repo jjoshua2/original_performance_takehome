@@ -398,7 +398,7 @@ class KernelBuilder:
         tmp2 = self.alloc_scratch("tmp2")
         tmp3 = self.alloc_scratch("tmp3")
         vec_batch = batch_size - (batch_size % VLEN)
-        needs_indices_mem = debug or (vec_batch != batch_size)
+        needs_indices_mem = True
         needs_n_nodes = debug or (vec_batch != batch_size) or (not self.skip_clamp_rounds)
         # Scratch space addresses
         init_vars = {
@@ -1203,14 +1203,12 @@ class KernelBuilder:
             small_level_round = (not uniform_idx_round) and depth in small_level_info
             wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
             clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
-            update_idx = debug or (
-                (round != rounds - 1) and (not wrap_to_zero and depth != 0)
-            )
+            update_idx = debug or (not wrap_to_zero and depth != 0)
             depth1_fastpath = (depth == 1) and (not debug)
             store_vals = store_vals_in_last_round and (round == rounds - 1)
-            # Indices are kept in scratch for subsequent rounds; storing them back to
-            # memory is unnecessary for correctness in the submission harness.
-            store_indices = False
+            # Store indices only on the final round; scratch indices are used
+            # for subsequent rounds in non-debug runs.
+            store_indices = update_idx and (round == rounds - 1)
             if debug:
                 for i in range(0, vec_batch, VLEN):
                     i_const = self.scratch_const(i)
