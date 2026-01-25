@@ -417,6 +417,7 @@ class KernelBuilder:
         zero_v = self.scratch_vconst(0, "zero_v")
         one_v = self.scratch_vconst(1, "one_v")
         two_v = self.scratch_vconst(2, "two_v")
+        three_v = self.scratch_vconst(3, "three_v")
         five_v = self.scratch_vconst(5, "five_v")
 
         forest_values_p_v = self.alloc_scratch("forest_values_p_v", VLEN)
@@ -566,17 +567,10 @@ class KernelBuilder:
                 hash_ops += 3
         clamp_valu_ops = 4 if clamp_strategy == "flow" else 5
         valu_ops_per_block = 1 + hash_ops + clamp_valu_ops
-        ii_resource = max(
-            math.ceil(valu_ops_per_block / SLOT_LIMITS["valu"]),
-            math.ceil(VLEN / SLOT_LIMITS["load"]),
-        )
+        ii_resource = math.ceil(valu_ops_per_block / SLOT_LIMITS["valu"])
         ii_target = self.ii_target if self.ii_target is not None else ii_override
         if ii_target is None:
             ii_target = ii_resource
-        # The II schedule staggers independent blocks; a dependency bound derived
-        # from single-block latency is overly conservative here and prevents
-        # useful overlap between loads and compute.
-        ii_target = max(ii_target, ii_resource)
 
         buf_a = [
             {
@@ -702,11 +696,26 @@ class KernelBuilder:
             extra_loads,
             clamp_enabled,
             wrap_to_zero,
+            update_idx,
+            uniform_idx_round,
         ):
             body.append(("valu", ("^", val_addr, val_addr, node_addr)))
             emit_hash_vec_interleaved(
                 val_addr, vec_tmp1, vec_tmp2, round_idx, base_i, VLEN, extra_loads
             )
+            if not update_idx:
+                if extra_loads:
+                    body.extend(extra_loads)
+                    extra_loads.clear()
+                return
+            if uniform_idx_round:
+                body.append(("valu", ("&", vec_tmp1, val_addr, one_v)))
+                maybe_emit_loads(extra_loads)
+                body.append(("valu", ("+", idx_addr, vec_tmp1, one_v)))
+                if extra_loads:
+                    body.extend(extra_loads)
+                    extra_loads.clear()
+                return
             if wrap_to_zero:
                 maybe_emit_loads(extra_loads)
                 maybe_emit_loads(extra_loads)
@@ -734,7 +743,15 @@ class KernelBuilder:
                 body.extend(extra_loads)
                 extra_loads.clear()
 
-        def build_block_steps(block, clamp_enabled, wrap_to_zero):
+        def build_block_steps(
+            block,
+            clamp_enabled,
+            wrap_to_zero,
+            update_idx,
+            uniform_idx_round,
+            depth1_fastpath,
+            store_vals,
+        ):
             steps = [("valu", ("^", block["val"], block["val"], block["node"]))]
             for op1, val1, op2, op3, val3 in HASH_STAGES:
                 mul_const = self._hash_fuse_mul_const(op1, op2, op3, val3)
@@ -770,6 +787,24 @@ class KernelBuilder:
                             (op2, block["val"], block["tmp1"], block["tmp2"]),
                         )
                     )
+            if store_vals:
+                steps.append(
+                    ("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], block["i_const"]))
+                )
+                steps.append(("store", ("vstore", tmp_addr_val, block["val"])))
+            if not update_idx:
+                return steps
+            if uniform_idx_round:
+                steps.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                steps.append(("valu", ("+", block["idx"], block["tmp1"], one_v)))
+                return steps
+            if depth1_fastpath:
+                steps.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                steps.append(
+                    ("valu", ("multiply_add", block["tmp2"], block["tmp3"], two_v, three_v))
+                )
+                steps.append(("valu", ("+", block["idx"], block["tmp2"], block["tmp1"])))
+                return steps
             if wrap_to_zero:
                 steps.append(("valu", ("+", block["idx"], zero_v, zero_v)))
                 return steps
@@ -799,10 +834,28 @@ class KernelBuilder:
                     )
             return steps
 
-        def emit_compute_ii(blocks, extra_loads, clamp_enabled, wrap_to_zero):
+        def emit_compute_ii(
+            blocks,
+            extra_loads,
+            clamp_enabled,
+            wrap_to_zero,
+            update_idx,
+            uniform_idx_round,
+            depth1_fastpath,
+            store_vals,
+        ):
             load_spread = max(load_interleave, math.ceil(VLEN / ii_target))
             steps_by_block = [
-                build_block_steps(block, clamp_enabled, wrap_to_zero) for block in blocks
+                build_block_steps(
+                    block,
+                    clamp_enabled,
+                    wrap_to_zero,
+                    update_idx,
+                    uniform_idx_round,
+                    depth1_fastpath,
+                    store_vals,
+                )
+                for block in blocks
             ]
             max_steps = max(len(steps) for steps in steps_by_block)
             total_phases = max_steps + ii_target * (len(blocks) - 1)
@@ -817,7 +870,16 @@ class KernelBuilder:
                 body.extend(extra_loads)
                 extra_loads.clear()
 
-        def emit_compute_blockwise(blocks, extra_loads, clamp_enabled, wrap_to_zero):
+        def emit_compute_blockwise(
+            blocks,
+            extra_loads,
+            clamp_enabled,
+            wrap_to_zero,
+            update_idx,
+            uniform_idx_round,
+            depth1_fastpath,
+            store_vals,
+        ):
             for block in blocks:
                 body.append(("valu", ("^", block["val"], block["val"], block["node"])))
                 emit_hash_vec_interleaved(
@@ -829,6 +891,27 @@ class KernelBuilder:
                     VLEN,
                     extra_loads,
                 )
+                if store_vals:
+                    body.append(
+                        (
+                            "alu",
+                            ("+", tmp_addr_val, self.scratch["inp_values_p"], block["i_const"]),
+                        )
+                    )
+                    body.append(("store", ("vstore", tmp_addr_val, block["val"])))
+                if not update_idx:
+                    continue
+                if uniform_idx_round:
+                    body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                    body.append(("valu", ("+", block["idx"], block["tmp1"], one_v)))
+                    continue
+                if depth1_fastpath:
+                    body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                    body.append(
+                        ("valu", ("multiply_add", block["tmp2"], block["tmp3"], two_v, three_v))
+                    )
+                    body.append(("valu", ("+", block["idx"], block["tmp2"], block["tmp1"])))
+                    continue
                 if wrap_to_zero:
                     maybe_emit_loads(extra_loads)
                     maybe_emit_loads(extra_loads)
@@ -885,7 +968,16 @@ class KernelBuilder:
             for gi in range(0, len(blocks), block_group):
                 yield blocks[gi : gi + block_group]
 
-        def emit_compute_interleaved(blocks, extra_loads, clamp_enabled, wrap_to_zero):
+        def emit_compute_interleaved(
+            blocks,
+            extra_loads,
+            clamp_enabled,
+            wrap_to_zero,
+            update_idx,
+            uniform_idx_round,
+            depth1_fastpath,
+            store_vals,
+        ):
             def drain_loads(count: int = load_interleave):
                 maybe_emit_loads(extra_loads, count)
             for group in iter_block_groups(blocks):
@@ -935,6 +1027,49 @@ class KernelBuilder:
                         )
                     drain_loads()
 
+                if store_vals:
+                    for block in group:
+                        body.append(
+                            (
+                                "alu",
+                                ("+", tmp_addr_val, self.scratch["inp_values_p"], block["i_const"]),
+                            )
+                        )
+                        body.append(("store", ("vstore", tmp_addr_val, block["val"])))
+                    drain_loads()
+
+                if not update_idx:
+                    if extra_loads:
+                        body.extend(extra_loads)
+                        extra_loads.clear()
+                    continue
+                if uniform_idx_round:
+                    for block in group:
+                        body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                    drain_loads()
+                    for block in group:
+                        body.append(("valu", ("+", block["idx"], block["tmp1"], one_v)))
+                    drain_loads()
+                    if extra_loads:
+                        body.extend(extra_loads)
+                        extra_loads.clear()
+                    continue
+                if depth1_fastpath:
+                    for block in group:
+                        body.append(("valu", ("&", block["tmp1"], block["val"], one_v)))
+                    drain_loads()
+                    for block in group:
+                        body.append(
+                            ("valu", ("multiply_add", block["tmp2"], block["tmp3"], two_v, three_v))
+                        )
+                    drain_loads()
+                    for block in group:
+                        body.append(("valu", ("+", block["idx"], block["tmp2"], block["tmp1"])))
+                    drain_loads()
+                    if extra_loads:
+                        body.extend(extra_loads)
+                        extra_loads.clear()
+                    continue
                 if wrap_to_zero:
                     drain_loads()
                     drain_loads()
@@ -988,12 +1123,18 @@ class KernelBuilder:
                 body.append(("load", ("vload", val_addr, tmp_addr_val)))
 
         wrap_period = forest_height + 1
+        store_vals_in_last_round = (not debug) and bool(vec_batch)
         for round in range(rounds):
             depth = round % wrap_period
             uniform_idx_round = depth == 0
             small_level_round = (not uniform_idx_round) and depth in small_level_info
             wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
             clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
+            update_idx = debug or (
+                (round != rounds - 1) and not wrap_to_zero and depth != 0
+            )
+            depth1_fastpath = (depth == 1) and (not debug)
+            store_vals = store_vals_in_last_round and (round == rounds - 1)
             if debug:
                 for i in range(0, vec_batch, VLEN):
                     i_const = self.scratch_const(i)
@@ -1072,6 +1213,7 @@ class KernelBuilder:
                         base = i + u * VLEN
                         if base >= vec_batch:
                             break
+                        i_const = self.scratch_const(base)
                         idx_addr = idx_base + base
                         val_addr = val_base + base
                         buf = cur_buffers[u]
@@ -1080,7 +1222,25 @@ class KernelBuilder:
                         if uniform_idx_round:
                             node_addr = root_vec
                         elif small_level_round:
-                            emit_small_level_node(node_addr, idx_addr, depth, tmp1, tmp2, tmp3)
+                            if depth1_fastpath and depth == 1:
+                                node_vecs = small_level_info[depth]["node_vecs"]
+                                body.append(("valu", ("&", tmp3, val_addr, one_v)))
+                                body.append(
+                                    (
+                                        "flow",
+                                        (
+                                            "vselect",
+                                            node_addr,
+                                            tmp3,
+                                            node_vecs[1],
+                                            node_vecs[0],
+                                        ),
+                                    )
+                                )
+                            else:
+                                emit_small_level_node(
+                                    node_addr, idx_addr, depth, tmp1, tmp2, tmp3
+                                )
                         else:
                             prefetch(buf, idx_addr)
                             if gather_strategy == "round_robin":
@@ -1095,6 +1255,7 @@ class KernelBuilder:
                                 "tmp1": tmp1,
                                 "tmp2": tmp2,
                                 "tmp3": tmp3,
+                                "i_const": i_const,
                             }
                         )
                     if (
@@ -1113,6 +1274,7 @@ class KernelBuilder:
                                 base = i + u * VLEN
                                 if base >= vec_batch:
                                     break
+                                i_const = self.scratch_const(base)
                                 idx_addr = idx_base + base
                                 val_addr = val_base + base
                                 buf = next_buffers[u]
@@ -1121,9 +1283,25 @@ class KernelBuilder:
                                 if uniform_idx_round:
                                     node_addr = root_vec
                                 elif small_level_round:
-                                    emit_small_level_node(
-                                        node_addr, idx_addr, depth, tmp1, tmp2, tmp3
-                                    )
+                                    if depth1_fastpath and depth == 1:
+                                        node_vecs = small_level_info[depth]["node_vecs"]
+                                        body.append(("valu", ("&", tmp3, val_addr, one_v)))
+                                        body.append(
+                                            (
+                                                "flow",
+                                                (
+                                                    "vselect",
+                                                    node_addr,
+                                                    tmp3,
+                                                    node_vecs[1],
+                                                    node_vecs[0],
+                                                ),
+                                            )
+                                        )
+                                    else:
+                                        emit_small_level_node(
+                                            node_addr, idx_addr, depth, tmp1, tmp2, tmp3
+                                        )
                                 else:
                                     prefetch(buf, idx_addr)
                                     if gather_strategy == "round_robin":
@@ -1138,6 +1316,7 @@ class KernelBuilder:
                                         "tmp1": tmp1,
                                         "tmp2": tmp2,
                                         "tmp3": tmp3,
+                                        "i_const": i_const,
                                     }
                                 )
                             if (
@@ -1148,13 +1327,36 @@ class KernelBuilder:
                                 extra_loads.extend(gather_list_round_robin(next_gather_buffers))
                         if compute_schedule == "blockwise":
                             emit_compute_blockwise(
-                                cur_blocks, extra_loads, clamp_enabled, wrap_to_zero
+                                cur_blocks,
+                                extra_loads,
+                                clamp_enabled,
+                                wrap_to_zero,
+                                update_idx,
+                                uniform_idx_round,
+                                depth1_fastpath,
+                                store_vals,
                             )
                         elif compute_schedule == "ii":
-                            emit_compute_ii(cur_blocks, extra_loads, clamp_enabled, wrap_to_zero)
+                            emit_compute_ii(
+                                cur_blocks,
+                                extra_loads,
+                                clamp_enabled,
+                                wrap_to_zero,
+                                update_idx,
+                                uniform_idx_round,
+                                depth1_fastpath,
+                                store_vals,
+                            )
                         else:
                             emit_compute_interleaved(
-                                cur_blocks, extra_loads, clamp_enabled, wrap_to_zero
+                                cur_blocks,
+                                extra_loads,
+                                clamp_enabled,
+                                wrap_to_zero,
+                                update_idx,
+                                uniform_idx_round,
+                                depth1_fastpath,
+                                store_vals,
                             )
                         cur_blocks = next_blocks
                         cur_buffers, next_buffers = next_buffers, cur_buffers
@@ -1179,30 +1381,28 @@ class KernelBuilder:
                 body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
                 body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i, debug=debug))
                 debug_slot(("compare", tmp_val, (round, i, "hashed_val")))
-                # idx = 2*idx + (1 + (val & 1))
-                body.append(("alu", ("&", tmp1, tmp_val, one_const)))
-                body.append(("alu", ("+", tmp3, tmp1, one_const)))
-                body.append(("alu", ("<<", tmp_idx, tmp_idx, one_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                debug_slot(("compare", tmp_idx, (round, i, "next_idx")))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                debug_slot(("compare", tmp_idx, (round, i, "wrapped_idx")))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
+                if update_idx:
+                    # idx = 2*idx + (1 + (val & 1))
+                    body.append(("alu", ("&", tmp1, tmp_val, one_const)))
+                    body.append(("alu", ("+", tmp3, tmp1, one_const)))
+                    body.append(("alu", ("<<", tmp_idx, tmp_idx, one_const)))
+                    body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
+                    debug_slot(("compare", tmp_idx, (round, i, "next_idx")))
+                    # idx = 0 if idx >= n_nodes else idx
+                    body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
+                    body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
+                    debug_slot(("compare", tmp_idx, (round, i, "wrapped_idx")))
+                    # mem[inp_indices_p + i] = idx
+                    body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
+                    body.append(("store", ("store", tmp_addr, tmp_idx)))
                 # mem[inp_values_p + i] = val
                 body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
                 body.append(("store", ("store", tmp_addr, tmp_val)))
 
-        if not debug and vec_batch:
+        if not debug and vec_batch and not store_vals_in_last_round:
             for i in range(0, vec_batch, VLEN):
                 i_const = self.scratch_const(i)
-                idx_addr = idx_base + i
                 val_addr = val_base + i
-                body.append(("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("vstore", tmp_addr_idx, idx_addr)))
                 body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
                 body.append(("store", ("vstore", tmp_addr_val, val_addr)))
 
@@ -1210,6 +1410,23 @@ class KernelBuilder:
         self.instrs.extend(body_instrs)
         # Required to match with the yield in reference_kernel2
         self.instrs.append({"flow": [("pause",)]})
+
+        # Re-pack the prologue (everything before the first pause) to better
+        # utilize VLIW slots. This keeps the pause barrier intact for debug
+        # runs while reducing cycle overhead in the setup phase.
+        pause_idx = None
+        for idx, instr in enumerate(self.instrs):
+            if "flow" in instr and instr["flow"] and instr["flow"][0][0] == "pause":
+                pause_idx = idx
+                break
+        if pause_idx is not None and pause_idx > 0:
+            prologue_slots: list[tuple[Engine, tuple]] = []
+            for instr in self.instrs[:pause_idx]:
+                for engine, slots in instr.items():
+                    for slot in slots:
+                        prologue_slots.append((engine, slot))
+            packed_prologue = self.build(prologue_slots, vliw=True)
+            self.instrs = packed_prologue + self.instrs[pause_idx:]
 
 BASELINE = 147734
 
