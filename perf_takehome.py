@@ -459,6 +459,22 @@ class KernelBuilder:
                 "node_vecs": node_vecs,
             }
 
+        # Pre-allocate hash constants to move const loads into prologue
+        for op1, val1, op2, op3, val3 in HASH_STAGES:
+            mul_const = self._hash_fuse_mul_const(op1, op2, op3, val3)
+            if mul_const is not None:
+                self.scratch_vconst(mul_const)
+                self.scratch_vconst(val1)
+            else:
+                self.scratch_vconst(val1)
+                self.scratch_vconst(val3)
+
+        # Pre-allocate batch offset constants (0, 8, 16, 24, ...)
+        # Even if not all used, packing them in prologue is more efficient
+        vec_batch_prealloc = batch_size - (batch_size % VLEN)
+        for i in range(0, vec_batch_prealloc, VLEN):
+            self.scratch_const(i)
+
         # Pause instructions are matched up with yield statements in the reference
         # kernel to let you debug at intermediate steps. The testing harness in this
         # file requires these match up to the reference kernel's yields, but the
@@ -974,6 +990,7 @@ class KernelBuilder:
             uniform_idx_round,
             depth1_fastpath,
             store_vals,
+            store_indices=False,
         ):
             def drain_loads(count: int = load_interleave):
                 maybe_emit_loads(extra_loads, count)
@@ -1063,6 +1080,16 @@ class KernelBuilder:
                     for block in group:
                         body.append(("valu", ("+", block["idx"], block["tmp2"], block["tmp1"])))
                     drain_loads()
+                    if store_indices:
+                        for block in group:
+                            body.append(
+                                (
+                                    "alu",
+                                    ("+", tmp_addr_idx, self.scratch["inp_indices_p"], block["i_const"]),
+                                )
+                            )
+                            body.append(("store", ("vstore", tmp_addr_idx, block["idx"])))
+                        drain_loads()
                     if extra_loads:
                         body.extend(extra_loads)
                         extra_loads.clear()
@@ -1106,6 +1133,16 @@ class KernelBuilder:
                     else:
                         drain_loads()
                         drain_loads()
+                if store_indices:
+                    for block in group:
+                        body.append(
+                            (
+                                "alu",
+                                ("+", tmp_addr_idx, self.scratch["inp_indices_p"], block["i_const"]),
+                            )
+                        )
+                        body.append(("store", ("vstore", tmp_addr_idx, block["idx"])))
+                    drain_loads()
                 if extra_loads:
                     body.extend(extra_loads)
                     extra_loads.clear()
@@ -1127,11 +1164,10 @@ class KernelBuilder:
             small_level_round = (not uniform_idx_round) and depth in small_level_info
             wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
             clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
-            update_idx = debug or (
-                (round != rounds - 1) and not wrap_to_zero and depth != 0
-            )
+            update_idx = debug or (not wrap_to_zero and depth != 0)
             depth1_fastpath = (depth == 1) and (not debug)
             store_vals = store_vals_in_last_round and (round == rounds - 1)
+            store_indices = store_vals  # Store indices on last round too
             if debug:
                 for i in range(0, vec_batch, VLEN):
                     i_const = self.scratch_const(i)
@@ -1354,6 +1390,7 @@ class KernelBuilder:
                                 uniform_idx_round,
                                 depth1_fastpath,
                                 store_vals,
+                                store_indices,
                             )
                         cur_blocks = next_blocks
                         cur_buffers, next_buffers = next_buffers, cur_buffers
