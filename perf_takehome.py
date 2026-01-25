@@ -45,7 +45,7 @@ class KernelBuilder:
         load_interleave: int = 1,
         compute_schedule: str = "stagewise",
         hash_interleave: tuple[int, int, int] | None = None,
-        block_group: int | None = 2,
+        block_group: int | None = 1,
         gather_strategy: str = "by_buffer",
         ii_target: int | None = None,
         clamp_strategy: str = "valu",
