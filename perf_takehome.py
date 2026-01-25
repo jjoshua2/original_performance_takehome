@@ -396,20 +396,17 @@ class KernelBuilder:
         tmp2 = self.alloc_scratch("tmp2")
         tmp3 = self.alloc_scratch("tmp3")
         # Scratch space addresses
-        init_vars = [
-            "rounds",
-            "n_nodes",
-            "batch_size",
-            "forest_height",
-            "forest_values_p",
-            "inp_indices_p",
-            "inp_values_p",
-        ]
+        init_vars = {
+            "n_nodes": 1,
+            "forest_values_p": 4,
+            "inp_indices_p": 5,
+            "inp_values_p": 6,
+        }
         for v in init_vars:
             self.alloc_scratch(v, 1)
-        for i, v in enumerate(init_vars):
-            self.add("load", ("const", tmp1, i))
-            self.add("load", ("load", self.scratch[v], tmp1))
+        for name, idx in init_vars.items():
+            self.add("load", ("const", tmp1, idx))
+            self.add("load", ("load", self.scratch[name], tmp1))
 
         zero_const = self.scratch_const(0)
         one_const = self.scratch_const(1)
