@@ -1196,7 +1196,7 @@ class KernelBuilder:
                 body.append(("load", ("vload", val_addr, tmp_addr_val)))
 
         wrap_period = forest_height + 1
-        store_vals_in_last_round = (not debug) and bool(vec_batch)
+        store_vals_in_last_round = False
         for round in range(rounds):
             depth = round % wrap_period
             uniform_idx_round = depth == 0
@@ -1206,9 +1206,7 @@ class KernelBuilder:
             update_idx = debug or (not wrap_to_zero and depth != 0)
             depth1_fastpath = (depth == 1) and (not debug)
             store_vals = store_vals_in_last_round and (round == rounds - 1)
-            # Store indices only on the final round; scratch indices are used
-            # for subsequent rounds in non-debug runs.
-            store_indices = update_idx and (round == rounds - 1)
+            store_indices = False
             if debug:
                 for i in range(0, vec_batch, VLEN):
                     i_const = self.scratch_const(i)
@@ -1477,8 +1475,11 @@ class KernelBuilder:
         if not debug and vec_batch and not store_vals_in_last_round:
             for i in range(0, vec_batch, VLEN):
                 i_const = self.scratch_const(i)
+                idx_addr = idx_base + i
                 val_addr = val_base + i
+                body.append(("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], i_const)))
                 body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
+                body.append(("store", ("vstore", tmp_addr_idx, idx_addr)))
                 body.append(("store", ("vstore", tmp_addr_val, val_addr)))
 
         if debug:
