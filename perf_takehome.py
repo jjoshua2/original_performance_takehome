@@ -499,10 +499,6 @@ class KernelBuilder:
 
         body = []  # array of slots
 
-        # Scratch arrays for indices/values (kept in scratch across rounds)
-        idx_base = self.alloc_scratch("idx_buf", batch_size)
-        val_base = self.alloc_scratch("val_buf", batch_size)
-
         # Vector scratch registers
         vec_idx = self.alloc_scratch("vec_idx", VLEN)
         vec_val = self.alloc_scratch("vec_val", VLEN)
@@ -519,6 +515,12 @@ class KernelBuilder:
             vec_level_tmp = self.alloc_scratch("vec_level_tmp", VLEN)
         vec_node_val_b = self.alloc_scratch("vec_node_val_b", VLEN)
         vec_addr_b = self.alloc_scratch("vec_addr_b", VLEN)
+        vec_idx_regs = [
+            self.alloc_scratch(f"vec_idx_u{ui}", VLEN) for ui in range(self.unroll)
+        ]
+        vec_val_regs = [
+            self.alloc_scratch(f"vec_val_u{ui}", VLEN) for ui in range(self.unroll)
+        ]
 
         # Scalar scratch registers (tail handling)
         tmp_idx = self.alloc_scratch("tmp_idx")
@@ -1187,27 +1189,13 @@ class KernelBuilder:
                     body.extend(extra_loads)
                     extra_loads.clear()
 
-        if not debug and vec_batch:
-            for i in range(0, vec_batch, VLEN):
-                i_const = self.scratch_const(i)
-                idx_addr = idx_base + i
-                val_addr = val_base + i
-                body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("vload", val_addr, tmp_addr_val)))
-
         wrap_period = forest_height + 1
-        store_vals_in_last_round = False
-        for round in range(rounds):
-            depth = round % wrap_period
-            uniform_idx_round = depth == 0
-            small_level_round = (not uniform_idx_round) and depth in small_level_info
-            wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
-            clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
-            update_idx = debug or (not wrap_to_zero and depth != 0)
-            depth1_fastpath = (depth == 1) and (not debug)
-            store_vals = store_vals_in_last_round and (round == rounds - 1)
-            store_indices = False
-            if debug:
+        if debug:
+            for round in range(rounds):
+                depth = round % wrap_period
+                uniform_idx_round = depth == 0
+                wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
+                update_idx = debug or (not wrap_to_zero and depth != 0)
                 for i in range(0, vec_batch, VLEN):
                     i_const = self.scratch_const(i)
                     lane_keys = [(round, i + lane, "idx") for lane in range(VLEN)]
@@ -1271,216 +1259,213 @@ class KernelBuilder:
                     body.append(("store", ("vstore", tmp_addr_idx, vec_idx)))
                     # mem[inp_values_p + i] = val
                     body.append(("store", ("vstore", tmp_addr_val, vec_val)))
-            else:
-                if vec_batch:
-                    group_stride = unroll * VLEN
-                    i = 0
-                    cur_buffers = buf_a
-                    next_buffers = buf_b
-                    cur_tmp_sets = tmp_sets_a
-                    next_tmp_sets = tmp_sets_b
-                    cur_blocks = []
-                    cur_gather_buffers = []
+                for i in range(vec_batch, batch_size):
+                    i_const = self.scratch_const(i)
+                    # idx = mem[inp_indices_p + i]
+                    body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
+                    body.append(("load", ("load", tmp_idx, tmp_addr)))
+                    debug_slot(("compare", tmp_idx, (round, i, "idx")))
+                    # val = mem[inp_values_p + i]
+                    body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
+                    body.append(("load", ("load", tmp_val, tmp_addr)))
+                    debug_slot(("compare", tmp_val, (round, i, "val")))
+                    # node_val = mem[forest_values_p + idx]
+                    body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
+                    body.append(("load", ("load", tmp_node_val, tmp_addr)))
+                    debug_slot(("compare", tmp_node_val, (round, i, "node_val")))
+                    # val = myhash(val ^ node_val)
+                    body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
+                    body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i, debug=debug))
+                    debug_slot(("compare", tmp_val, (round, i, "hashed_val")))
+                    if update_idx:
+                        # idx = 2*idx + (1 + (val & 1))
+                        body.append(("alu", ("&", tmp1, tmp_val, one_const)))
+                        body.append(("alu", ("+", tmp3, tmp1, one_const)))
+                        body.append(("alu", ("<<", tmp_idx, tmp_idx, one_const)))
+                        body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
+                        debug_slot(("compare", tmp_idx, (round, i, "next_idx")))
+                        # idx = 0 if idx >= n_nodes else idx
+                        body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
+                        body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
+                        debug_slot(("compare", tmp_idx, (round, i, "wrapped_idx")))
+                        # mem[inp_indices_p + i] = idx
+                        body.append(
+                            ("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const))
+                        )
+                        body.append(("store", ("store", tmp_addr, tmp_idx)))
+                    # mem[inp_values_p + i] = val
+                    body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
+                    body.append(("store", ("store", tmp_addr, tmp_val)))
+        else:
+            if vec_batch:
+                group_stride = unroll * VLEN
+                for block_base in range(0, vec_batch, group_stride):
+                    blocks = []
+                    gather_buffers = []
                     for u in range(unroll):
-                        base = i + u * VLEN
+                        base = block_base + u * VLEN
                         if base >= vec_batch:
                             break
                         i_const = self.scratch_const(base)
-                        idx_addr = idx_base + base
-                        val_addr = val_base + base
-                        buf = cur_buffers[u]
-                        tmp1, tmp2, tmp3 = cur_tmp_sets[u]
-                        node_addr = buf["node"]
-                        if uniform_idx_round:
-                            node_addr = root_vec
-                        elif small_level_round:
-                            if depth1_fastpath and depth == 1:
-                                node_vecs = small_level_info[depth]["node_vecs"]
-                                body.append(("valu", ("&", tmp3, val_addr, one_v)))
-                                body.append(
-                                    (
-                                        "flow",
-                                        (
-                                            "vselect",
-                                            node_addr,
-                                            tmp3,
-                                            node_vecs[1],
-                                            node_vecs[0],
-                                        ),
-                                    )
-                                )
-                            else:
-                                emit_small_level_node(
-                                    node_addr, idx_addr, depth, tmp1, tmp2, tmp3
-                                )
-                        else:
-                            prefetch(buf, idx_addr)
-                            if gather_strategy == "round_robin":
-                                cur_gather_buffers.append(buf)
-                            else:
-                                body.extend(gather_list(buf))
-                        cur_blocks.append(
+                        idx_addr = vec_idx_regs[u]
+                        val_addr = vec_val_regs[u]
+                        body.append(
+                            ("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], i_const))
+                        )
+                        body.append(("load", ("vload", idx_addr, tmp_addr_idx)))
+                        body.append(
+                            ("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const))
+                        )
+                        body.append(("load", ("vload", val_addr, tmp_addr_val)))
+                        buf = buf_a[u]
+                        tmp1, tmp2, tmp3 = tmp_sets_a[u]
+                        blocks.append(
                             {
                                 "idx": idx_addr,
                                 "val": val_addr,
-                                "node": node_addr,
                                 "tmp1": tmp1,
                                 "tmp2": tmp2,
                                 "tmp3": tmp3,
                                 "i_const": i_const,
+                                "buf": buf,
                             }
                         )
-                    if (
-                        not uniform_idx_round
-                        and gather_strategy == "round_robin"
-                        and cur_gather_buffers
-                    ):
-                        body.extend(gather_list_round_robin(cur_gather_buffers))
-                    i += group_stride
-                    while cur_blocks:
+
+                    for round in range(rounds):
+                        depth = round % wrap_period
+                        uniform_idx_round = depth == 0
+                        small_level_round = (not uniform_idx_round) and depth in small_level_info
+                        wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
+                        clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
+                        update_idx = not wrap_to_zero and depth != 0
+                        depth1_fastpath = depth == 1
                         extra_loads = []
-                        next_blocks = []
-                        next_gather_buffers = []
-                        if i < vec_batch:
-                            for u in range(unroll):
-                                base = i + u * VLEN
-                                if base >= vec_batch:
-                                    break
-                                i_const = self.scratch_const(base)
-                                idx_addr = idx_base + base
-                                val_addr = val_base + base
-                                buf = next_buffers[u]
-                                tmp1, tmp2, tmp3 = next_tmp_sets[u]
-                                node_addr = buf["node"]
-                                if uniform_idx_round:
-                                    node_addr = root_vec
-                                elif small_level_round:
-                                    if depth1_fastpath and depth == 1:
-                                        node_vecs = small_level_info[depth]["node_vecs"]
-                                        body.append(("valu", ("&", tmp3, val_addr, one_v)))
-                                        body.append(
+                        gather_buffers.clear()
+                        for block in blocks:
+                            node_addr = block["buf"]["node"]
+                            if uniform_idx_round:
+                                node_addr = root_vec
+                            elif small_level_round:
+                                if depth1_fastpath and depth == 1:
+                                    node_vecs = small_level_info[depth]["node_vecs"]
+                                    body.append(("valu", ("&", block["tmp3"], block["val"], one_v)))
+                                    body.append(
+                                        (
+                                            "flow",
                                             (
-                                                "flow",
-                                                (
-                                                    "vselect",
-                                                    node_addr,
-                                                    tmp3,
-                                                    node_vecs[1],
-                                                    node_vecs[0],
-                                                ),
-                                            )
+                                                "vselect",
+                                                node_addr,
+                                                block["tmp3"],
+                                                node_vecs[1],
+                                                node_vecs[0],
+                                            ),
                                         )
-                                    else:
-                                        emit_small_level_node(
-                                            node_addr, idx_addr, depth, tmp1, tmp2, tmp3
-                                        )
+                                    )
                                 else:
-                                    prefetch(buf, idx_addr)
-                                    if gather_strategy == "round_robin":
-                                        next_gather_buffers.append(buf)
-                                    else:
-                                        extra_loads.extend(gather_list(buf))
-                                next_blocks.append(
-                                    {
-                                        "idx": idx_addr,
-                                        "val": val_addr,
-                                        "node": node_addr,
-                                        "tmp1": tmp1,
-                                        "tmp2": tmp2,
-                                        "tmp3": tmp3,
-                                        "i_const": i_const,
-                                    }
-                                )
-                            if (
-                                not uniform_idx_round
-                                and gather_strategy == "round_robin"
-                                and next_gather_buffers
-                            ):
-                                extra_loads.extend(gather_list_round_robin(next_gather_buffers))
+                                    emit_small_level_node(
+                                        node_addr,
+                                        block["idx"],
+                                        depth,
+                                        block["tmp1"],
+                                        block["tmp2"],
+                                        block["tmp3"],
+                                    )
+                            else:
+                                prefetch(block["buf"], block["idx"])
+                                if gather_strategy == "round_robin":
+                                    gather_buffers.append(block["buf"])
+                                else:
+                                    extra_loads.extend(gather_list(block["buf"]))
+                            block["node"] = node_addr
+                        if (
+                            not uniform_idx_round
+                            and gather_strategy == "round_robin"
+                            and gather_buffers
+                        ):
+                            extra_loads.extend(gather_list_round_robin(gather_buffers))
                         if compute_schedule == "blockwise":
                             emit_compute_blockwise(
-                                cur_blocks,
+                                blocks,
                                 extra_loads,
                                 clamp_enabled,
                                 wrap_to_zero,
                                 update_idx,
                                 uniform_idx_round,
                                 depth1_fastpath,
-                                store_vals,
+                                False,
                             )
                         elif compute_schedule == "ii":
                             emit_compute_ii(
-                                cur_blocks,
+                                blocks,
                                 extra_loads,
                                 clamp_enabled,
                                 wrap_to_zero,
                                 update_idx,
                                 uniform_idx_round,
                                 depth1_fastpath,
-                                store_vals,
+                                False,
                             )
                         else:
                             emit_compute_interleaved(
-                                cur_blocks,
+                                blocks,
                                 extra_loads,
                                 clamp_enabled,
                                 wrap_to_zero,
                                 update_idx,
                                 uniform_idx_round,
                                 depth1_fastpath,
-                                store_vals,
-                                store_indices,
+                                False,
+                                False,
                             )
-                        cur_blocks = next_blocks
-                        cur_buffers, next_buffers = next_buffers, cur_buffers
-                        cur_tmp_sets, next_tmp_sets = next_tmp_sets, cur_tmp_sets
-                        i += group_stride
+                    for block in blocks:
+                        body.append(
+                            ("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], block["i_const"]))
+                        )
+                        body.append(
+                            ("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], block["i_const"]))
+                        )
+                        body.append(("store", ("vstore", tmp_addr_idx, block["idx"])))
+                        body.append(("store", ("vstore", tmp_addr_val, block["val"])))
 
-            for i in range(vec_batch, batch_size):
-                i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                debug_slot(("compare", tmp_idx, (round, i, "idx")))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                debug_slot(("compare", tmp_val, (round, i, "val")))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                debug_slot(("compare", tmp_node_val, (round, i, "node_val")))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i, debug=debug))
-                debug_slot(("compare", tmp_val, (round, i, "hashed_val")))
-                if update_idx:
-                    # idx = 2*idx + (1 + (val & 1))
-                    body.append(("alu", ("&", tmp1, tmp_val, one_const)))
-                    body.append(("alu", ("+", tmp3, tmp1, one_const)))
-                    body.append(("alu", ("<<", tmp_idx, tmp_idx, one_const)))
-                    body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                    debug_slot(("compare", tmp_idx, (round, i, "next_idx")))
-                    # idx = 0 if idx >= n_nodes else idx
-                    body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                    body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                    debug_slot(("compare", tmp_idx, (round, i, "wrapped_idx")))
-                    # mem[inp_indices_p + i] = idx
-                    body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                    body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
-
-        if not debug and vec_batch and not store_vals_in_last_round:
-            for i in range(0, vec_batch, VLEN):
-                i_const = self.scratch_const(i)
-                idx_addr = idx_base + i
-                val_addr = val_base + i
-                body.append(("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], i_const)))
-                body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("vstore", tmp_addr_idx, idx_addr)))
-                body.append(("store", ("vstore", tmp_addr_val, val_addr)))
+            for round in range(rounds):
+                depth = round % wrap_period
+                wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
+                update_idx = not wrap_to_zero and depth != 0
+                for i in range(vec_batch, batch_size):
+                    i_const = self.scratch_const(i)
+                    # idx = mem[inp_indices_p + i]
+                    body.append(
+                        ("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const))
+                    )
+                    body.append(("load", ("load", tmp_idx, tmp_addr)))
+                    # val = mem[inp_values_p + i]
+                    body.append(
+                        ("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const))
+                    )
+                    body.append(("load", ("load", tmp_val, tmp_addr)))
+                    # node_val = mem[forest_values_p + idx]
+                    body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
+                    body.append(("load", ("load", tmp_node_val, tmp_addr)))
+                    # val = myhash(val ^ node_val)
+                    body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
+                    body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i, debug=False))
+                    if update_idx:
+                        # idx = 2*idx + (1 + (val & 1))
+                        body.append(("alu", ("&", tmp1, tmp_val, one_const)))
+                        body.append(("alu", ("+", tmp3, tmp1, one_const)))
+                        body.append(("alu", ("<<", tmp_idx, tmp_idx, one_const)))
+                        body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
+                        # idx = 0 if idx >= n_nodes else idx
+                        body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
+                        body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
+                        # mem[inp_indices_p + i] = idx
+                        body.append(
+                            ("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const))
+                        )
+                        body.append(("store", ("store", tmp_addr, tmp_idx)))
+                    # mem[inp_values_p + i] = val
+                    body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
+                    body.append(("store", ("store", tmp_addr, tmp_val)))
 
         if debug:
             body_instrs = self.build(body, vliw=True)
