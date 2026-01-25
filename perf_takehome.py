@@ -1157,7 +1157,6 @@ class KernelBuilder:
                 i_const = self.scratch_const(i)
                 idx_addr = idx_base + i
                 val_addr = val_base + i
-                body.append(("valu", ("+", idx_addr, zero_v, zero_v)))
                 body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
                 body.append(("load", ("vload", val_addr, tmp_addr_val)))
 
@@ -1169,7 +1168,9 @@ class KernelBuilder:
             small_level_round = (not uniform_idx_round) and depth in small_level_info
             wrap_to_zero = self.skip_clamp_rounds and (depth == forest_height)
             clamp_enabled = (not self.skip_clamp_rounds) or wrap_to_zero
-            update_idx = debug or (not wrap_to_zero and depth != 0)
+            update_idx = debug or (
+                (round != rounds - 1) and (not wrap_to_zero and depth != 0)
+            )
             depth1_fastpath = (depth == 1) and (not debug)
             store_vals = store_vals_in_last_round and (round == rounds - 1)
             # Indices are kept in scratch for subsequent rounds; storing them back to
