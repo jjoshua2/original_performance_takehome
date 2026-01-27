@@ -22,6 +22,14 @@ class Candidate:
     cycles: int
 
 
+def normalize_params(params: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(params)
+    hash_interleave = normalized.get("hash_interleave")
+    if isinstance(hash_interleave, list):
+        normalized["hash_interleave"] = tuple(hash_interleave)
+    return normalized
+
+
 def evaluate(
     params: dict[str, Any],
     forest_height: int,
@@ -29,6 +37,7 @@ def evaluate(
     batch_size: int,
     cache: dict[tuple[tuple[str, Any], ...], int],
 ) -> int:
+    params = normalize_params(params)
     key = tuple(sorted(params.items()))
     if key in cache:
         return cache[key]
@@ -92,6 +101,7 @@ def main() -> None:
     }
     overrides = json.loads(args.seed_params)
     base_params.update(overrides)
+    base_params = normalize_params(base_params)
 
     hash_interleave_space = []
     if args.hash_interleave_space:
@@ -108,7 +118,7 @@ def main() -> None:
             "gather_strategy": ["by_buffer", "round_robin"],
             "ii_target": [None, 2, 3, 4],
             "clamp_strategy": ["valu", "flow"],
-            "small_level_max_depth": [1, 2],
+            "small_level_max_depth": [1, 2, 3],
             "skip_clamp_rounds": [True, False],
             "hash_interleave": hash_interleave_space,
         }
@@ -129,6 +139,7 @@ def main() -> None:
         seen = set()
         for cand in beam:
             for params in generate_neighbors(cand.params, search_space):
+                params = normalize_params(params)
                 key = tuple(sorted(params.items()))
                 if key in seen:
                     continue
