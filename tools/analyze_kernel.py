@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+import argparse
+from collections import Counter, defaultdict
+
+from frozen_problem import Machine, Tree, Input, N_CORES, VLEN, build_mem_image
+from perf_takehome import KernelBuilder
+
+
+def build_machine(args: argparse.Namespace) -> Machine:
+    forest = Tree.generate(args.forest_height)
+    inp = Input.generate(forest, args.batch_size, args.rounds)
+    mem = build_mem_image(forest, inp)
+    kb = KernelBuilder(
+        unroll=args.unroll,
+        load_interleave=args.load_interleave,
+        compute_schedule=args.compute_schedule,
+        hash_interleave=args.hash_interleave,
+        block_group=args.block_group,
+        gather_strategy=args.gather_strategy,
+        ii_target=args.ii_target,
+        clamp_strategy=args.clamp_strategy,
+        skip_clamp_rounds=args.skip_clamp_rounds,
+        small_level_max_depth=args.small_level_max_depth,
+    )
+    kb.build_kernel(forest.height, len(forest.values), len(inp.indices), args.rounds)
+    machine = Machine(mem, kb.instrs, kb.debug_info(), n_cores=N_CORES)
+    machine.enable_pause = False
+    machine.enable_debug = False
+    return machine
+
+
+def analyze_instrs(instrs: list[dict]) -> dict:
+    slot_counts = Counter()
+    bundle_counts = Counter()
+    bundle_sizes = []
+    for instr in instrs:
+        bundle_sizes.append(sum(len(slots) for slots in instr.values()))
+        for engine, slots in instr.items():
+            slot_counts[engine] += len(slots)
+        bundle_counts[len(instr)] += 1
+    totals = sum(slot_counts.values())
+    return {
+        "slot_counts": slot_counts,
+        "bundle_counts": bundle_counts,
+        "bundle_sizes": bundle_sizes,
+        "total_slots": totals,
+    }
+
+
+def summarize_utilization(instrs: list[dict]) -> dict:
+    engine_slots = defaultdict(int)
+    engine_cycles = defaultdict(int)
+    for instr in instrs:
+        for engine in instr:
+            engine_cycles[engine] += 1
+        for engine, slots in instr.items():
+            engine_slots[engine] += len(slots)
+    return {
+        "engine_cycles": engine_cycles,
+        "engine_slots": engine_slots,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Analyze kernel instruction mix.")
+    parser.add_argument("--forest-height", type=int, default=10)
+    parser.add_argument("--rounds", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--unroll", type=int, default=7)
+    parser.add_argument("--load-interleave", type=int, default=1)
+    parser.add_argument("--compute-schedule", default="stagewise")
+    parser.add_argument("--hash-interleave", type=int, nargs=3, default=None)
+    parser.add_argument("--block-group", type=int, default=1)
+    parser.add_argument("--gather-strategy", default="by_buffer")
+    parser.add_argument("--ii-target", type=int, default=None)
+    parser.add_argument("--clamp-strategy", default="valu")
+    parser.add_argument("--skip-clamp-rounds", action="store_true")
+    parser.add_argument("--small-level-max-depth", type=int, default=2)
+    parser.add_argument("--run", action="store_true", help="Run machine to collect cycles.")
+    args = parser.parse_args()
+
+    machine = build_machine(args)
+    instrs = machine.instrs
+    analysis = analyze_instrs(instrs)
+    utilization = summarize_utilization(instrs)
+
+    print("Instruction bundles:", len(instrs))
+    print("Average bundle size:", sum(analysis["bundle_sizes"]) / len(instrs))
+    print("Slot counts by engine:")
+    for engine, count in analysis["slot_counts"].most_common():
+        share = count / analysis["total_slots"] if analysis["total_slots"] else 0
+        print(f"  {engine}: {count} ({share:.1%})")
+    print("Bundle type counts (engines per bundle):")
+    for bundle_size, count in sorted(analysis["bundle_counts"].items()):
+        print(f"  {bundle_size}: {count}")
+    print("Engine cycles (bundles with engine present):")
+    for engine, count in sorted(utilization["engine_cycles"].items()):
+        print(f"  {engine}: {count}")
+    print("Engine slot totals:")
+    for engine, count in sorted(utilization["engine_slots"].items()):
+        print(f"  {engine}: {count}")
+
+    if args.run:
+        machine.run()
+        print("Cycles:", machine.cycle)
+
+
+if __name__ == "__main__":
+    main()
