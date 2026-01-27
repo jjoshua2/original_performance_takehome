@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 import argparse
+import os
+import sys
 from collections import Counter, defaultdict
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS_DIR = os.path.join(ROOT_DIR, "tests")
+sys.path.insert(0, ROOT_DIR)
+sys.path.insert(0, TESTS_DIR)
 
 from frozen_problem import Machine, Tree, Input, N_CORES, VLEN, build_mem_image
 from perf_takehome import KernelBuilder
+from problem import SLOT_LIMITS
 
 
-def build_machine(args: argparse.Namespace) -> Machine:
+def build_machine(args: argparse.Namespace) -> tuple[Machine, list[dict]]:
     forest = Tree.generate(args.forest_height)
     inp = Input.generate(forest, args.batch_size, args.rounds)
     mem = build_mem_image(forest, inp)
@@ -23,10 +31,11 @@ def build_machine(args: argparse.Namespace) -> Machine:
         small_level_max_depth=args.small_level_max_depth,
     )
     kb.build_kernel(forest.height, len(forest.values), len(inp.indices), args.rounds)
-    machine = Machine(mem, kb.instrs, kb.debug_info(), n_cores=N_CORES)
+    instrs = kb.instrs
+    machine = Machine(mem, instrs, kb.debug_info(), n_cores=N_CORES)
     machine.enable_pause = False
     machine.enable_debug = False
-    return machine
+    return machine, instrs
 
 
 def analyze_instrs(instrs: list[dict]) -> dict:
@@ -61,6 +70,19 @@ def summarize_utilization(instrs: list[dict]) -> dict:
     }
 
 
+def summarize_bundle_capacity(instrs: list[dict]) -> dict[str, float]:
+    if not instrs:
+        return {}
+    totals = defaultdict(int)
+    for instr in instrs:
+        for engine, slots in instr.items():
+            totals[engine] += len(slots)
+    averages = {}
+    for engine, total in totals.items():
+        averages[engine] = total / len(instrs)
+    return averages
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze kernel instruction mix.")
     parser.add_argument("--forest-height", type=int, default=10)
@@ -79,10 +101,10 @@ def main() -> None:
     parser.add_argument("--run", action="store_true", help="Run machine to collect cycles.")
     args = parser.parse_args()
 
-    machine = build_machine(args)
-    instrs = machine.instrs
+    machine, instrs = build_machine(args)
     analysis = analyze_instrs(instrs)
     utilization = summarize_utilization(instrs)
+    avg_slots = summarize_bundle_capacity(instrs)
 
     print("Instruction bundles:", len(instrs))
     print("Average bundle size:", sum(analysis["bundle_sizes"]) / len(instrs))
@@ -99,6 +121,11 @@ def main() -> None:
     print("Engine slot totals:")
     for engine, count in sorted(utilization["engine_slots"].items()):
         print(f"  {engine}: {count}")
+    print("Average slots per bundle (utilization vs limits):")
+    for engine, avg in sorted(avg_slots.items()):
+        limit = SLOT_LIMITS.get(engine, 1)
+        pct = (avg / limit) if limit else 0
+        print(f"  {engine}: {avg:.2f}/{limit} ({pct:.1%})")
 
     if args.run:
         machine.run()

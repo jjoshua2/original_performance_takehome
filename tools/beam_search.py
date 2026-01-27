@@ -2,8 +2,15 @@
 import argparse
 import json
 import math
+import os
+import sys
 from dataclasses import dataclass
 from typing import Any
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS_DIR = os.path.join(ROOT_DIR, "tests")
+sys.path.insert(0, ROOT_DIR)
+sys.path.insert(0, TESTS_DIR)
 
 from frozen_problem import Machine, Tree, Input, N_CORES, build_mem_image
 from perf_takehome import KernelBuilder
@@ -15,7 +22,16 @@ class Candidate:
     cycles: int
 
 
-def evaluate(params: dict[str, Any], forest_height: int, rounds: int, batch_size: int) -> int:
+def evaluate(
+    params: dict[str, Any],
+    forest_height: int,
+    rounds: int,
+    batch_size: int,
+    cache: dict[tuple[tuple[str, Any], ...], int],
+) -> int:
+    key = tuple(sorted(params.items()))
+    if key in cache:
+        return cache[key]
     forest = Tree.generate(forest_height)
     inp = Input.generate(forest, batch_size, rounds)
     mem = build_mem_image(forest, inp)
@@ -25,6 +41,7 @@ def evaluate(params: dict[str, Any], forest_height: int, rounds: int, batch_size
     machine.enable_pause = False
     machine.enable_debug = False
     machine.run()
+    cache[key] = machine.cycle
     return machine.cycle
 
 
@@ -52,6 +69,7 @@ def main() -> None:
     parser.add_argument("--beam-width", type=int, default=5)
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--seed-params", type=str, default="{}")
+    parser.add_argument("--max-evals", type=int, default=None)
     args = parser.parse_args()
 
     base_params = {
@@ -82,8 +100,13 @@ def main() -> None:
         }
     )
 
+    cache: dict[tuple[tuple[str, Any], ...], int] = {}
+    eval_count = 0
     print("Evaluating seed params...")
-    seed_cycles = evaluate(base_params, args.forest_height, args.rounds, args.batch_size)
+    seed_cycles = evaluate(
+        base_params, args.forest_height, args.rounds, args.batch_size, cache
+    )
+    eval_count += 1
     beam = [Candidate(base_params, seed_cycles)]
     print(f"Seed cycles: {seed_cycles}")
 
@@ -96,8 +119,17 @@ def main() -> None:
                 if key in seen:
                     continue
                 seen.add(key)
-                cycles = evaluate(params, args.forest_height, args.rounds, args.batch_size)
+                if args.max_evals is not None and eval_count >= args.max_evals:
+                    break
+                cycles = evaluate(
+                    params, args.forest_height, args.rounds, args.batch_size, cache
+                )
+                eval_count += 1
                 candidates.append(Candidate(params, cycles))
+            if args.max_evals is not None and eval_count >= args.max_evals:
+                break
+        if args.max_evals is not None and eval_count >= args.max_evals:
+            break
         candidates.sort(key=lambda c: c.cycles)
         beam = candidates[: args.beam_width]
         best = beam[0]
