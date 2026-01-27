@@ -50,7 +50,7 @@ class KernelBuilder:
         ii_target: int | None = None,
         clamp_strategy: str = "valu",
         skip_clamp_rounds: bool = True,
-        small_level_max_depth: int = 3,
+        small_level_max_depth: int = 2,
     ):
         self.instrs = []
         self.scratch = {}
@@ -398,7 +398,7 @@ class KernelBuilder:
         tmp2 = self.alloc_scratch("tmp2")
         tmp3 = self.alloc_scratch("tmp3")
         vec_batch = batch_size - (batch_size % VLEN)
-        needs_indices_mem = True
+        needs_indices_mem = debug or (vec_batch != batch_size)
         needs_n_nodes = debug or (vec_batch != batch_size) or (not self.skip_clamp_rounds)
         # Scratch space addresses
         init_vars = {
@@ -1486,11 +1486,8 @@ class KernelBuilder:
         if not debug and vec_batch and not store_vals_in_last_round:
             for i in range(0, vec_batch, VLEN):
                 i_const = self.scratch_const(i)
-                idx_addr = idx_base + i
                 val_addr = val_base + i
-                body.append(("alu", ("+", tmp_addr_idx, self.scratch["inp_indices_p"], i_const)))
                 body.append(("alu", ("+", tmp_addr_val, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("vstore", tmp_addr_idx, idx_addr)))
                 body.append(("store", ("vstore", tmp_addr_val, val_addr)))
 
         if debug:
