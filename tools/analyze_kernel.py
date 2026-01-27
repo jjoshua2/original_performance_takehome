@@ -42,16 +42,21 @@ def analyze_instrs(instrs: list[dict]) -> dict:
     slot_counts = Counter()
     bundle_counts = Counter()
     bundle_sizes = []
+    op_counts = Counter()
     for instr in instrs:
         bundle_sizes.append(sum(len(slots) for slots in instr.values()))
         for engine, slots in instr.items():
             slot_counts[engine] += len(slots)
+            for slot in slots:
+                if slot:
+                    op_counts[(engine, slot[0])] += 1
         bundle_counts[len(instr)] += 1
     totals = sum(slot_counts.values())
     return {
         "slot_counts": slot_counts,
         "bundle_counts": bundle_counts,
         "bundle_sizes": bundle_sizes,
+        "op_counts": op_counts,
         "total_slots": totals,
     }
 
@@ -146,6 +151,9 @@ def main() -> None:
             f"Bottleneck: {bottleneck_engine} at {ratio:.1%} of limit "
             f"({avg_slots[bottleneck_engine]:.2f}/{limit})."
         )
+    print("Top instruction ops:")
+    for (engine, op), count in analysis["op_counts"].most_common(10):
+        print(f"  {engine}:{op} -> {count}")
 
     if args.run:
         machine.run()
