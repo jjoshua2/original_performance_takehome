@@ -70,6 +70,12 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--seed-params", type=str, default="{}")
     parser.add_argument("--max-evals", type=int, default=None)
+    parser.add_argument(
+        "--hash-interleave-space",
+        type=str,
+        default="",
+        help="Semicolon-delimited list like '1,1,1;1,2,1' to search hash interleave.",
+    )
     args = parser.parse_args()
 
     base_params = {
@@ -87,6 +93,12 @@ def main() -> None:
     overrides = json.loads(args.seed_params)
     base_params.update(overrides)
 
+    hash_interleave_space = []
+    if args.hash_interleave_space:
+        for group in args.hash_interleave_space.split(";"):
+            parts = [int(p) for p in group.split(",") if p]
+            if len(parts) == 3:
+                hash_interleave_space.append(tuple(parts))
     search_space = neighbor_sets(
         {
             "unroll": [4, 5, 6, 7, 8],
@@ -97,6 +109,8 @@ def main() -> None:
             "ii_target": [None, 2, 3, 4],
             "clamp_strategy": ["valu", "flow"],
             "small_level_max_depth": [1, 2],
+            "skip_clamp_rounds": [True, False],
+            "hash_interleave": hash_interleave_space,
         }
     )
 

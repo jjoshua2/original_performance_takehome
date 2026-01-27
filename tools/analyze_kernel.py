@@ -83,6 +83,20 @@ def summarize_bundle_capacity(instrs: list[dict]) -> dict[str, float]:
     return averages
 
 
+def report_bottleneck(avg_slots: dict[str, float]) -> tuple[str, float, int]:
+    best_engine = ""
+    best_ratio = 0.0
+    best_limit = 0
+    for engine, avg in avg_slots.items():
+        limit = SLOT_LIMITS.get(engine, 1)
+        ratio = (avg / limit) if limit else 0.0
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_engine = engine
+            best_limit = limit
+    return best_engine, best_ratio, best_limit
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze kernel instruction mix.")
     parser.add_argument("--forest-height", type=int, default=10)
@@ -126,6 +140,12 @@ def main() -> None:
         limit = SLOT_LIMITS.get(engine, 1)
         pct = (avg / limit) if limit else 0
         print(f"  {engine}: {avg:.2f}/{limit} ({pct:.1%})")
+    bottleneck_engine, ratio, limit = report_bottleneck(avg_slots)
+    if bottleneck_engine:
+        print(
+            f"Bottleneck: {bottleneck_engine} at {ratio:.1%} of limit "
+            f"({avg_slots[bottleneck_engine]:.2f}/{limit})."
+        )
 
     if args.run:
         machine.run()
