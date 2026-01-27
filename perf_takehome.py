@@ -50,7 +50,7 @@ class KernelBuilder:
         ii_target: int | None = None,
         clamp_strategy: str = "valu",
         skip_clamp_rounds: bool = True,
-        small_level_max_depth: int = 2,
+        small_level_max_depth: int = 3,
     ):
         self.instrs = []
         self.scratch = {}
@@ -673,31 +673,33 @@ class KernelBuilder:
                 and four_v is not None
                 and seven_v is not None
             ):
-                body.append(("valu", ("-", tmp1_addr, idx_addr, seven_v)))
-                body.append(("valu", ("&", tmp2_addr, tmp1_addr, one_v)))
+                # offset = idx - 7, then select based on bits 0..2 of offset
+                body.append(("valu", ("-", tmp3_addr, idx_addr, seven_v)))
+                body.append(("valu", ("&", tmp1_addr, tmp3_addr, one_v)))
                 body.append(
-                    ("flow", ("vselect", node_addr, tmp2_addr, node_vecs[1], node_vecs[0]))
+                    ("flow", ("vselect", node_addr, tmp1_addr, node_vecs[1], node_vecs[0]))
                 )
                 body.append(
-                    ("flow", ("vselect", tmp3_addr, tmp2_addr, node_vecs[3], node_vecs[2]))
+                    ("flow", ("vselect", vec_level_tmp, tmp1_addr, node_vecs[3], node_vecs[2]))
                 )
                 body.append(
-                    ("flow", ("vselect", vec_level_tmp, tmp2_addr, node_vecs[5], node_vecs[4]))
+                    ("flow", ("vselect", tmp2_addr, tmp1_addr, node_vecs[5], node_vecs[4]))
                 )
+                body.append(("valu", ("&", tmp1_addr, tmp3_addr, two_v)))
                 body.append(
-                    ("flow", ("vselect", tmp2_addr, tmp2_addr, node_vecs[7], node_vecs[6]))
+                    ("flow", ("vselect", node_addr, tmp1_addr, vec_level_tmp, node_addr))
                 )
-                body.append(("valu", ("&", tmp1_addr, tmp1_addr, two_v)))
+                body.append(("valu", ("&", tmp1_addr, tmp3_addr, one_v)))
                 body.append(
-                    ("flow", ("vselect", node_addr, tmp1_addr, tmp3_addr, node_addr))
+                    ("flow", ("vselect", vec_level_tmp, tmp1_addr, node_vecs[7], node_vecs[6]))
                 )
+                body.append(("valu", ("&", tmp1_addr, tmp3_addr, two_v)))
                 body.append(
-                    ("flow", ("vselect", tmp3_addr, tmp1_addr, tmp2_addr, vec_level_tmp))
+                    ("flow", ("vselect", tmp2_addr, tmp1_addr, vec_level_tmp, tmp2_addr))
                 )
-                body.append(("valu", ("-", tmp1_addr, idx_addr, seven_v)))
-                body.append(("valu", ("&", tmp1_addr, tmp1_addr, four_v)))
+                body.append(("valu", ("&", tmp1_addr, tmp3_addr, four_v)))
                 body.append(
-                    ("flow", ("vselect", node_addr, tmp1_addr, tmp3_addr, node_addr))
+                    ("flow", ("vselect", node_addr, tmp1_addr, tmp2_addr, node_addr))
                 )
                 return True
             return False
